@@ -550,7 +550,26 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     tabBar.clipsToBounds = NO;
     CGFloat insetX = 16.0;
     CGFloat pillH = 56.0;
+
+    /*
+     * 底栏垂直位置修正
+     * -----------------------------------------------------------------
+     * 原实现把玻璃胶囊固定在 tabBar 顶部（pillY = -2），而 tabBar.bounds
+     * 高度包含底部安全区（Home Indicator，通常 34pt，整体约 83pt），
+     * 于是胶囊底边到屏幕底边会空出约 29pt，视觉上底栏明显偏高。
+     * 现在改为在 tabBar 内垂直居中，并把底栏项一起下移相同的位移，
+     * 保持图标/文字与胶囊的相对关系完全不变（实测可点击），
+     * 只把整组内容压到更贴近屏幕底部的位置。
+     * 无 Home Indicator 的机型（tabBar 高约 49pt）仍沿用原来的 -2。
+     */
     CGFloat pillY = -2.0;
+    CGFloat itemShift = 0.0;
+    if (bounds.size.height > pillH + 4.0) {
+        pillY = floor((bounds.size.height - pillH) * 0.5);
+        if (pillY < -2.0) pillY = -2.0;
+        itemShift = pillY + 2.0;
+    }
+
     CGRect pillFrame = CGRectMake(insetX, pillY, bounds.size.width - insetX * 2.0, pillH);
     WCDFauxGlassView *glass = WCDAttachFauxGlass(tabBar, pillFrame, pillH * 0.5);
     if (!glass) return;
@@ -583,7 +602,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
 
         for (NSUInteger idx = 0; idx < customItems.count && idx < count; idx++) {
             UIView *itemView = customItems[idx];
-            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, 0.0, slotW, bounds.size.height);
+            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, itemShift, slotW, bounds.size.height);
             if (!CGRectEqualToRect(itemView.frame, f)) {
                 itemView.frame = f;
             }
@@ -603,7 +622,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
         }
         for (NSUInteger idx = 0; idx < sysButtons.count && idx < count; idx++) {
             UIView *btn = sysButtons[idx];
-            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, 0.0, slotW, bounds.size.height);
+            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, itemShift, slotW, bounds.size.height);
             if (!CGRectEqualToRect(btn.frame, f)) {
                 btn.frame = f;
             }
