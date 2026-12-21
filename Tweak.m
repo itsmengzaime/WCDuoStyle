@@ -7,6 +7,20 @@
 
 static const NSInteger WCDFauxGlassTag = 0x57434447; // 'WCDG'
 
+/*
+ * 玻璃面整体通透度（全局生效：底栏胶囊、搜索框、导航栏按钮等所有
+ * WCDFauxGlassView 面）
+ * ---------------------------------------------------------------------
+ * WCDFauxGlassOpacity      : 模糊玻璃层整体 alpha，1.0 = 原样不透明
+ * WCDFauxTintAlphaDark     : 深色模式染色层 alpha（原 0.34）
+ * WCDFauxTintAlphaLight    : 浅色模式染色层 alpha（原 0.46）
+ * 当前为「通透」档：壁纸可透出，接近 iOS 原生玻璃。
+ * 更淡可下调 WCDFauxGlassOpacity 至 0.55，更实可上调至 0.88。
+ */
+static const CGFloat WCDFauxGlassOpacity = 0.72;
+static const CGFloat WCDFauxTintAlphaDark = 0.24;
+static const CGFloat WCDFauxTintAlphaLight = 0.33;
+
 static inline BOOL WCDIsBelowIOS26(void) {
     return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26;
 }
@@ -148,6 +162,7 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         _blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
         _blurView.userInteractionEnabled = NO;
         _blurView.clipsToBounds = YES;
+        _blurView.alpha = WCDFauxGlassOpacity;
         _blurView.layer.cornerCurve = kCACornerCurveContinuous;
         [self addSubview:_blurView];
 
@@ -156,9 +171,9 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
             _tintOverlay.userInteractionEnabled = NO;
             _tintOverlay.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
                 if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                    return [UIColor colorWithWhite:0.18 alpha:0.34];
+                    return [UIColor colorWithWhite:0.18 alpha:WCDFauxTintAlphaDark];
                 }
-                return [UIColor colorWithWhite:1.0 alpha:0.46];
+                return [UIColor colorWithWhite:1.0 alpha:WCDFauxTintAlphaLight];
             }];
             [_blurView.contentView addSubview:_tintOverlay];
 
