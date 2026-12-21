@@ -4,6 +4,7 @@
 #import "RuntimeHook.h"
 #import "TopInsetMath.h"
 #include <stdlib.h>
+#include <dlfcn.h>
 
 static const NSInteger WCDFauxGlassTag = 0x57434447; // 'WCDG'
 
@@ -20,6 +21,31 @@ static const NSInteger WCDFauxGlassTag = 0x57434447; // 'WCDG'
 static const CGFloat WCDFauxGlassOpacity = 0.72;
 static const CGFloat WCDFauxTintAlphaDark = 0.24;
 static const CGFloat WCDFauxTintAlphaLight = 0.33;
+
+/*
+ * 仿 Liquid Glass 拟真层（仅 iOS < 26 走 UIBlurEffect 回退时生效）
+ * ---------------------------------------------------------------------
+ * 系统 UIGlassEffect 只在 iOS 26+ 存在，低版本无法拿到真实折射，
+ * 这里用「模糊层微放大 + 边缘双环 + 顶部镜面高光 + 底部反光 + 边缘色散」
+ * 合成近似效果，高光跟随设备倾斜移动（CoreMotion 动态加载，可关）。
+ *
+ * WCDLiquidRefractionScale    : 模糊层放大倍数，模拟边缘透镜折射，1.0 关闭
+ * WCDLiquidDispersionAlpha    : 边缘色散（青/品红）强度
+ * WCDLiquidSpecularAlpha      : 顶部镜面高光强度
+ * WCDLiquidBottomReflectAlpha : 底部反射光强度
+ * WCDLiquidRimAlphaDark/Light : 边缘亮线 alpha（深/浅色）
+ * WCDLiquidMotionGlowEnabled  : 高光是否跟随设备倾斜
+ */
+static const CGFloat WCDLiquidRefractionScale = 1.055;
+static const CGFloat WCDLiquidDispersionAlpha = 0.22;
+static const CGFloat WCDLiquidSpecularAlpha = 0.40;
+static const CGFloat WCDLiquidBottomReflectAlpha = 0.10;
+static const CGFloat WCDLiquidRimAlphaDark = 0.26;
+static const CGFloat WCDLiquidRimAlphaLight = 0.70;
+static const BOOL WCDLiquidMotionGlowEnabled = YES;
+
+static void WCDRegisterLiquidGlass(id glass);
+static void WCDStartMotionGlow(void);
 
 static inline BOOL WCDIsBelowIOS26(void) {
     return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26;
@@ -123,12 +149,18 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 #pragma mark - Glass Surface
 
 @interface WCDFauxGlassView : UIView
+@property (nonatomic, strong) UIView *clipView;
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIView *tintOverlay;
 @property (nonatomic, strong) CAShapeLayer *borderLayer;
+@property (nonatomic, strong) CAGradientLayer *specularLayer;
+@property (nonatomic, strong) CAGradientLayer *bottomReflectLayer;
+@property (nonatomic, strong) CAGradientLayer *dispersionLayer;
+@property (nonatomic, strong) CAShapeLayer *dispersionMaskLayer;
 @property (nonatomic, assign) CGFloat glassCornerRadius;
 @property (nonatomic, assign) BOOL usesNativeGlassEffect;
 - (void)updateGlassAppearance;
+- (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
 @end
 
 @implementation WCDFauxGlassView
@@ -159,12 +191,19 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
             effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
         }
 
+        _clipView = [[UIView alloc] initWithFrame:CGRectZero];
+        _clipView.userInteractionEnabled = NO;
+        _clipView.backgroundColor = UIColor.clearColor;
+        _clipView.clipsToBounds = YES;
+        _clipView.layer.cornerCurve = kCACornerCurveContinuous;
+        [self addSubview:_clipView];
+
         _blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
         _blurView.userInteractionEnabled = NO;
         _blurView.clipsToBounds = YES;
         _blurView.alpha = WCDFauxGlassOpacity;
         _blurView.layer.cornerCurve = kCACornerCurveContinuous;
-        [self addSubview:_blurView];
+        [_clipView addSubview:_blurView];
 
         if (!_usesNativeGlassEffect) {
             _tintOverlay = [[UIView alloc] initWithFrame:CGRectZero];
@@ -180,9 +219,52 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
             _borderLayer = [CAShapeLayer layer];
             _borderLayer.fillColor = UIColor.clearColor.CGColor;
             [self.layer addSublayer:_borderLayer];
+
+            // 顶部镜面高光：模拟光源在玻璃上表面的反射带走
+            _specularLayer = [CAGradientLayer layer];
+            _specularLayer.colors = @[
+                (id)[UIColor colorWithWhite:1.0 alpha:WCDLiquidSpecularAlpha].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:WCDLiquidSpecularAlpha * 0.32].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+            ];
+            _specularLayer.locations = @[@0.0, @0.19, @0.58];
+            _specularLayer.startPoint = CGPointMake(0.14, 0.0);
+            _specularLayer.endPoint = CGPointMake(0.86, 0.92);
+            [_clipView.layer addSublayer:_specularLayer];
+
+            // 底部反射光：模拟玻璃厚度的内反射
+            _bottomReflectLayer = [CAGradientLayer layer];
+            _bottomReflectLayer.colors = @[
+                (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                (id)[UIColor colorWithWhite:1.0 alpha:WCDLiquidBottomReflectAlpha].CGColor
+            ];
+            _bottomReflectLayer.locations = @[@0.0, @1.0];
+            _bottomReflectLayer.startPoint = CGPointMake(0.5, 0.62);
+            _bottomReflectLayer.endPoint = CGPointMake(0.5, 1.0);
+            [_clipView.layer addSublayer:_bottomReflectLayer];
+
+            // 边缘色散：青/品红微光，模拟折射时的分光
+            _dispersionLayer = [CAGradientLayer layer];
+            _dispersionLayer.colors = @[
+                (id)[UIColor colorWithRed:0.35 green:0.86 blue:1.0 alpha:WCDLiquidDispersionAlpha].CGColor,
+                (id)[UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:0.0].CGColor,
+                (id)[UIColor colorWithRed:1.0 green:0.55 blue:0.92 alpha:WCDLiquidDispersionAlpha].CGColor
+            ];
+            _dispersionLayer.locations = @[@0.0, @0.5, @1.0];
+            _dispersionLayer.startPoint = CGPointMake(0.0, 0.1);
+            _dispersionLayer.endPoint = CGPointMake(1.0, 0.9);
+
+            _dispersionMaskLayer = [CAShapeLayer layer];
+            _dispersionMaskLayer.fillColor = UIColor.clearColor.CGColor;
+            _dispersionMaskLayer.strokeColor = UIColor.blackColor.CGColor;
+            _dispersionMaskLayer.lineWidth = 3.5;
+            _dispersionLayer.mask = _dispersionMaskLayer;
+            [_clipView.layer addSublayer:_dispersionLayer];
         }
 
         [self updateGlassAppearance];
+        WCDRegisterLiquidGlass(self);
+        WCDStartMotionGlow();
     }
     return self;
 }
@@ -196,7 +278,18 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         ? MIN(self.glassCornerRadius, MIN(bounds.size.width, bounds.size.height) * 0.5)
         : MIN(bounds.size.width, bounds.size.height) * 0.5;
 
+    _clipView.frame = bounds;
+    if (_clipView.layer.cornerRadius != radius) {
+        _clipView.layer.cornerRadius = radius;
+    }
+
+    CGFloat refraction = WCDLiquidRefractionScale;
+    if (refraction < 1.0001) refraction = 1.0;
+    _blurView.transform = CGAffineTransformIdentity;
     _blurView.frame = bounds;
+    if (refraction > 1.0) {
+        _blurView.transform = CGAffineTransformMakeScale(refraction, refraction);
+    }
     if (_blurView.layer.cornerRadius != radius) {
         _blurView.layer.cornerRadius = radius;
         if (_usesNativeGlassEffect) {
@@ -225,6 +318,15 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         _borderLayer.lineWidth = 1.0 / MAX(UIScreen.mainScreen.scale, 2.0);
 
         self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _specularLayer.frame = bounds;
+        _bottomReflectLayer.frame = bounds;
+        _dispersionLayer.frame = bounds;
+        _dispersionMaskLayer.frame = bounds;
+        _dispersionMaskLayer.path = path.CGPath;
+        [CATransaction commit];
     }
     [self updateGlassAppearance];
 }
@@ -237,16 +339,99 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 - (void)updateGlassAppearance {
     if (_usesNativeGlassEffect) return;
     BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     _borderLayer.strokeColor = isDark
-        ? [UIColor colorWithWhite:1.0 alpha:0.20].CGColor
-        : [UIColor colorWithWhite:1.0 alpha:0.82].CGColor;
+        ? [UIColor colorWithWhite:1.0 alpha:WCDLiquidRimAlphaDark].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:WCDLiquidRimAlphaLight].CGColor;
+    _dispersionLayer.opacity = isDark ? 0.72f : 1.0f;
+    _specularLayer.opacity = isDark ? 0.62f : 1.0f;
+    _bottomReflectLayer.opacity = isDark ? 0.5f : 1.0f;
+    [CATransaction commit];
     self.layer.shadowColor = UIColor.blackColor.CGColor;
     self.layer.shadowOpacity = isDark ? 0.28f : 0.08f;
     self.layer.shadowRadius = 7.0;
     self.layer.shadowOffset = CGSizeMake(0.0, 2.0);
 }
 
+// 高光随设备倾斜移动：重力分量 (-1...1) 映射到渐变方向
+- (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY {
+    if (_usesNativeGlassEffect || !_specularLayer) return;
+    CGFloat dx = MAX(-0.42, MIN(0.42, tiltX * 0.9));
+    CGFloat dy = MAX(-0.30, MIN(0.30, tiltY * 0.6));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _specularLayer.startPoint = CGPointMake(0.5 + dx - 0.36, 0.0 + dy * 0.35);
+    _specularLayer.endPoint = CGPointMake(0.5 + dx + 0.36, 0.92 + dy * 0.35);
+    _dispersionLayer.startPoint = CGPointMake(0.5 - dx * 0.7, 0.08);
+    _dispersionLayer.endPoint = CGPointMake(0.5 + dx * 0.7, 0.92);
+    [CATransaction commit];
+}
+
 @end
+
+#pragma mark - Liquid Glass Fidelity (iOS < 26)
+
+typedef struct {
+    double x;
+    double y;
+    double z;
+} WCDMotionAcceleration;
+
+static NSHashTable *WCDLiquidGlassRegistry(void) {
+    static NSHashTable *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+static void WCDRegisterLiquidGlass(id glass) {
+    if (!glass) return;
+    NSHashTable *table = WCDLiquidGlassRegistry();
+    if (![table containsObject:glass]) [table addObject:glass];
+}
+
+static void WCDApplyMotionTilt(CGFloat tiltX, CGFloat tiltY) {
+    for (id glass in WCDLiquidGlassRegistry().allObjects) {
+        if ([glass isKindOfClass:WCDFauxGlassView.class]) {
+            [(WCDFauxGlassView *)glass applyMotionTiltX:tiltX tiltY:tiltY];
+        }
+    }
+}
+
+// CoreMotion 通过 dlopen 动态加载，避免为旧版本额外引入链接依赖
+static void WCDStartMotionGlow(void) {
+    static BOOL started = NO;
+    if (started || !WCDLiquidMotionGlowEnabled) return;
+    started = YES;
+
+    void *handle = dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_LAZY);
+    Class motionClass = handle ? NSClassFromString(@"CMMotionManager") : Nil;
+    if (!motionClass) return;
+
+    id manager = ((id (*)(id, SEL))objc_msgSend)((id)motionClass, sel_registerName("new"));
+    if (!manager) return;
+
+    BOOL available = ((BOOL (*)(id, SEL))objc_msgSend)(manager, sel_registerName("isDeviceMotionAvailable"));
+    if (!available) return;
+
+    ((void (*)(id, SEL, double))objc_msgSend)(manager, sel_registerName("setDeviceMotionUpdateInterval:"),
+                                             (double)(1.0 / 15.0));
+    void (^handler)(id, id) = ^(id motion, id error) {
+        if (!motion) return;
+        SEL gravitySel = sel_registerName("gravity");
+        if (![motion respondsToSelector:gravitySel]) return;
+        WCDMotionAcceleration gravity =
+            ((WCDMotionAcceleration (*)(id, SEL))objc_msgSend)(motion, gravitySel);
+        WCDApplyMotionTilt((CGFloat)gravity.x, (CGFloat)gravity.y);
+    };
+    handler = (void (^)(id, id))[handler copy];
+    ((void (*)(id, SEL, id, id))objc_msgSend)(manager,
+                                             sel_registerName("startDeviceMotionUpdatesToQueue:withHandler:"),
+                                             [NSOperationQueue mainQueue], handler);
+}
 
 static BOOL WCDContainsVisualEffectView(UIView *view, int depth) {
     if (!view || depth > 3 || view.hidden || view.alpha < 0.01) return NO;
@@ -658,7 +843,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
                 }
                 return [UIColor colorWithWhite:0.0 alpha:0.06];
             }];
-            [glass.blurView.contentView addSubview:selPill];
+            [glass.clipView addSubview:selPill];
         }
         CGFloat slotW = (pillFrame.size.width - pad * 2.0) / (CGFloat)count;
         CGFloat innerH = pillFrame.size.height - pad * 2.0;
