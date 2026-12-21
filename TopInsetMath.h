@@ -18,3 +18,13 @@ static inline double WCDContentFloor(double original, double barMinY, double bar
     double overlapBottom = fmin(barMaxY, viewMaxY) - viewMinY;
     return fmax(original, overlapBottom);
 }
+
+// Search result lists have to start below the floating search bar. WeChat keeps
+// a zero top inset on pages that never stretched under the bar, so once the bar
+// floats above the list the first row stays unreachable. The inset is the
+// larger of the covered height and whatever WeChat already reserved.
+static inline double WCDSearchListInset(double covered, double baseline) {
+    double target = (isfinite(covered) && covered > 0) ? covered : 0;
+    if (isfinite(baseline) && baseline > target) target = baseline;
+    return target;
+}

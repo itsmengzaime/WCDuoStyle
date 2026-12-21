@@ -1033,6 +1033,190 @@ static UIView *WCDSearchBackBeforeBox(UIView *view, UIView *bar, UIView *box, NS
     return nil;
 }
 
+#pragma mark - Search Result Overlap Fix
+
+// The redesign turns WeChat's search bar into a floating overlay. Pages that
+// never reserved room under the bar (FTS results, mini program search) keep a
+// zero top inset, so the first row renders under the bar and cannot be tapped.
+// We re-measure the overlap and raise the list inset to match.
+
+static char WCDSearchListBaselineKey;
+static char WCDSearchListScheduledKey;
+static IMP WCDOriginalTableLayout;
+static IMP WCDOriginalCollectionLayout;
+
+static UIViewController *WCDOwningViewController(UIView *view) {
+    for (UIResponder *responder = view.nextResponder; responder; responder = responder.nextResponder) {
+        if ([responder isKindOfClass:UIViewController.class]) return (UIViewController *)responder;
+    }
+    return nil;
+}
+
+static BOOL WCDViewClassNamed(UIView *view, NSString *name) {
+    Class cls = NSClassFromString(name);
+    return cls && [view isKindOfClass:cls];
+}
+
+static BOOL WCDIsSearchBarView(UIView *view) {
+    if (!view || view.hidden || view.alpha < 0.01 || CGRectIsEmpty(view.bounds)) return NO;
+    if ([view isKindOfClass:UISearchBar.class]) return YES;
+    if (WCDSearchBarClass && [view isKindOfClass:WCDSearchBarClass]) return YES;
+    return WCDViewClassNamed(view, @"WCSearchBar") ||
+           WCDViewClassNamed(view, @"WCWebSearchBar") ||
+           WCDViewClassNamed(view, @"MMUISearchBar");
+}
+
+static BOOL WCDHasActiveSearchField(UIView *view, NSUInteger depth) {
+    if (!view || depth == 0 || view.hidden || view.alpha < 0.01) return NO;
+    if ([view isKindOfClass:UITextField.class] && view.isFirstResponder) return YES;
+    for (UIView *subview in view.subviews) {
+        if (WCDHasActiveSearchField(subview, depth - 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL WCDIsSearchContext(UIView *bar) {
+    UIViewController *controller = WCDOwningViewController(bar);
+    NSString *name = controller ? NSStringFromClass(controller.class).lowercaseString : nil;
+    if (name.length &&
+        ([name containsString:@"search"] || [name containsString:@"fts"])) return YES;
+    return WCDHasActiveSearchField(bar, 6);
+}
+
+static void WCDScanResultLists(UIView *root, NSUInteger depth, UIScrollView **list, CGFloat *listArea,
+                               UIScrollView **fallback, CGFloat *fallbackArea) {
+    if (!root || depth == 0 || root.hidden || root.alpha < 0.01) return;
+    if ([root isKindOfClass:UIScrollView.class]) {
+        UIScrollView *scroll = (UIScrollView *)root;
+        CGRect frame = scroll.frame;
+        CGFloat width = CGRectGetWidth(frame);
+        CGFloat height = CGRectGetHeight(frame);
+        if (height > 1.0 && height >= width) {
+            CGFloat area = width * height;
+            if ([scroll isKindOfClass:UITableView.class] || [scroll isKindOfClass:UICollectionView.class]) {
+                if (area > *listArea) {
+                    *listArea = area;
+                    *list = scroll;
+                }
+            } else if (area > *fallbackArea && scroll.contentSize.height > height + 1.0) {
+                *fallbackArea = area;
+                *fallback = scroll;
+            }
+        }
+    }
+    for (UIView *subview in root.subviews) {
+        WCDScanResultLists(subview, depth - 1, list, listArea, fallback, fallbackArea);
+    }
+}
+
+static void WCDApplySearchListInset(UIScrollView *list, UIView *bar) {
+    if (!list || !bar || !list.superview || !bar.window) return;
+    if (CGRectIsEmpty(list.bounds) || CGRectIsEmpty(bar.bounds)) return;
+    if (!WCDViewIsVisibleIn(bar, bar.window)) return;
+    if (WCDViewIsVisibleIn(bar, list)) return;
+
+    CGRect barRect = [bar convertRect:bar.bounds toView:list.superview];
+    CGRect listRect = list.frame;
+    if (CGRectIsEmpty(barRect) || CGRectIsEmpty(listRect)) return;
+    if (CGRectGetMaxX(barRect) <= CGRectGetMinX(listRect) ||
+        CGRectGetMinX(barRect) >= CGRectGetMaxX(listRect)) return;
+
+    CGFloat covered = CGRectGetMaxY(barRect) - CGRectGetMinY(listRect);
+    if (!isfinite(covered) || covered <= 1.0) return;
+
+    NSNumber *baseline = objc_getAssociatedObject(list, &WCDSearchListBaselineKey);
+    if (!baseline) {
+        baseline = @(list.contentInset.top);
+        objc_setAssociatedObject(list, &WCDSearchListBaselineKey, baseline,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGFloat target = WCDSearchListInset(covered, baseline.doubleValue);
+    if (target <= 0 || fabs(list.contentInset.top - target) <= 0.5) return;
+
+    CGFloat previous = list.contentInset.top;
+    UIEdgeInsets inset = list.contentInset;
+    inset.top = target;
+    list.contentInset = inset;
+    UIEdgeInsets indicator = list.scrollIndicatorInsets;
+    indicator.top = target;
+    list.scrollIndicatorInsets = indicator;
+    if (list.contentOffset.y <= 0.5 - previous) {
+        list.contentOffset = CGPointMake(list.contentOffset.x, -target);
+    }
+    NSLog(@"[WCDuoStyle] search list top inset %.1f -> %.1f (covered %.1f)", previous, target, covered);
+}
+
+static void WCDFixSearchListInsets(UIView *bar) {
+    if (!NSThread.isMainThread || !bar || !bar.window) return;
+    if (!WCDIsSearchContext(bar)) return;
+    UIViewController *controller = WCDOwningViewController(bar);
+    UIView *root = controller.viewIfLoaded;
+    if (!root || !root.window) return;
+    UIScrollView *list = nil;
+    UIScrollView *fallback = nil;
+    CGFloat listArea = 0;
+    CGFloat fallbackArea = 0;
+    WCDScanResultLists(root, 6, &list, &listArea, &fallback, &fallbackArea);
+    WCDApplySearchListInset(list ?: fallback, bar);
+}
+
+static void WCDFixSearchListInsetsDeferred(UIView *bar) {
+    if (!bar || objc_getAssociatedObject(bar, &WCDSearchListScheduledKey)) return;
+    objc_setAssociatedObject(bar, &WCDSearchListScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakBar = bar;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strongBar = weakBar;
+        if (!strongBar) return;
+        objc_setAssociatedObject(strongBar, &WCDSearchListScheduledKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        WCDFixSearchListInsets(strongBar);
+    });
+}
+
+static void WCDReflowSearchResults(UIView *bar) {
+    WCDFixSearchListInsets(bar);
+    WCDFixSearchListInsetsDeferred(bar);
+}
+
+static UIView *WCDOverlappingSearchBar(UIView *view) {
+    UIView *current = view;
+    for (NSUInteger depth = 0; current && depth < 6; depth++, current = current.superview) {
+        UIView *parent = current.superview;
+        if (!parent) break;
+        for (UIView *sibling in parent.subviews) {
+            if (sibling == current) continue;
+            if (WCDIsSearchBarView(sibling)) return sibling;
+        }
+    }
+    return nil;
+}
+
+static UIView *WCDFirstSearchBarInView(UIView *root, NSUInteger depth) {
+    if (!root || depth == 0 || root.hidden || root.alpha < 0.01) return nil;
+    if (WCDIsSearchBarView(root)) return root;
+    for (UIView *subview in root.subviews) {
+        UIView *bar = WCDFirstSearchBarInView(subview, depth - 1);
+        if (bar) return bar;
+    }
+    return nil;
+}
+
+static void WCDHookListLayoutSubviews(id self, SEL selector, IMP original) {
+    if (original) ((void (*)(id, SEL))original)(self, selector);
+    if (!NSThread.isMainThread) return;
+    UIView *bar = WCDOverlappingSearchBar((UIView *)self);
+    if (!bar || !WCDIsSearchContext(bar)) return;
+    WCDApplySearchListInset((UIScrollView *)self, bar);
+}
+
+static void WCDHookTableLayoutSubviews(id self, SEL selector) {
+    WCDHookListLayoutSubviews(self, selector, WCDOriginalTableLayout);
+}
+
+static void WCDHookCollectionLayoutSubviews(id self, SEL selector) {
+    WCDHookListLayoutSubviews(self, selector, WCDOriginalCollectionLayout);
+}
+
 static void WCDStyleSearchBar(UIView *bar) {
     UIView *box = WCDViewProperty(bar, "searchBoxContainer");
     if (WCDViewIsVisibleIn(box, bar)) WCDMountWechatCapsule(box);
@@ -1068,6 +1252,7 @@ static void WCDHookSearchBarLayoutSubviews(id self, SEL selector) {
         }
     }
     WCDStyleSearchBar(self);
+    WCDReflowSearchResults(self);
 }
 
 static void WCDHookSearchLeftItem(id self, SEL selector, UIBarButtonItem *item) {
@@ -1077,6 +1262,11 @@ static void WCDHookSearchLeftItem(id self, SEL selector, UIBarButtonItem *item) 
 
 static void WCDHookSearchScreenLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalSearchScreenLayout)(self, selector);
+
+    UIView *rootView = ((UIViewController *)self).viewIfLoaded;
+    UIView *searchBar = WCDFirstSearchBarInView(rootView, 6);
+    if (searchBar) WCDReflowSearchResults(searchBar);
+
     UIView *container = WCDViewProperty(self, "navBarContainerView");
     if (!container.window || container.hidden) return;
 
@@ -1114,11 +1304,14 @@ static void WCDHookLegacySearchBarLayout(id self, SEL selector) {
 
     UIView *back = WCDFindSearchBackControl(self, 6, NO);
     WCDMountSearchBackGlass(back, self);
+
+    WCDReflowSearchResults(field ?: self);
 }
 
 static void WCDHookWebSearchBarLayout(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalWebSearchBarLayout)(self, selector);
     WCDStyleSearchBar(self);
+    WCDReflowSearchResults(self);
 }
 
 static BOOL WCDHookWebSearchCapsuleEnabled(id self, SEL selector) {
@@ -1599,6 +1792,12 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                   @encode(void), 3, @encode(id));
     installed += WCDInstallMethod(NSClassFromString(@"WCSearchViewController"), @selector(viewDidLayoutSubviews),
                                   (IMP)WCDHookSearchScreenLayout, &WCDOriginalSearchScreenLayout,
+                                  @encode(void), 2, NULL);
+    installed += WCDInstallMethod(UITableView.class, @selector(layoutSubviews),
+                                  (IMP)WCDHookTableLayoutSubviews, &WCDOriginalTableLayout,
+                                  @encode(void), 2, NULL);
+    installed += WCDInstallMethod(UICollectionView.class, @selector(layoutSubviews),
+                                  (IMP)WCDHookCollectionLayoutSubviews, &WCDOriginalCollectionLayout,
                                   @encode(void), 2, NULL);
     installed += WCDInstallMethod(NSClassFromString(@"VerticalWebSearch"), sel_registerName("associateSearchBarWith:"),
                                   (IMP)WCDHookBrandSearchHeader, &WCDOriginalBrandSearchHeader,

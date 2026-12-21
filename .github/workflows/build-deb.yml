@@ -1,0 +1,72 @@
+name: build-deb
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  rootless-rootful:
+    name: ${{ matrix.scheme }}
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [rootless, rootful]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          set -euo pipefail
+          brew install ldid xz || true
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          ls "$HOME/theos/sdks" | head -n 20
+
+      - name: Build ${{ matrix.scheme }}
+        env:
+          WCD_OBFUSCATE: "0"
+        run: |
+          set -euo pipefail
+          export WCD_THEOS="$HOME/theos"
+          chmod +x scripts/build-local.sh
+          ./scripts/build-local.sh ${{ matrix.scheme }}
+          find dist -name '*.deb'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-${{ matrix.scheme }}-deb
+          path: dist/**/*.deb
+          if-no-files-found: error
+
+  roothide:
+    name: roothide
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RootHide Theos
+        run: |
+          set -euo pipefail
+          brew install ldid ldid-procursus xz || true
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos-roothide"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
+          ls "$HOME/theos-roothide" | head -n 20
+
+      - name: Build roothide
+        env:
+          WCD_OBFUSCATE: "0"
+        run: |
+          set -euo pipefail
+          export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
+          chmod +x scripts/build-local.sh
+          ./scripts/build-local.sh roothide
+          find dist -name '*.deb'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-roothide-deb
+          path: dist/**/*.deb
+          if-no-files-found: error
