@@ -19,7 +19,10 @@ jobs:
           set -euo pipefail
           brew install ldid xz || true
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          if [ -z "$(ls -A "$HOME/theos/sdks" 2>/dev/null)" ]; then
+            rm -rf "$HOME/theos/sdks"
+            git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          fi
           ls "$HOME/theos/sdks" | head -n 20
 
       - name: Build ${{ matrix.scheme }}
@@ -50,7 +53,10 @@ jobs:
           set -euo pipefail
           brew install ldid ldid-procursus xz || true
           git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos-roothide"
-          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
+          if [ -z "$(ls -A "$HOME/theos-roothide/sdks" 2>/dev/null)" ]; then
+            rm -rf "$HOME/theos-roothide/sdks"
+            git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
+          fi
           ls "$HOME/theos-roothide" | head -n 20
 
       - name: Build roothide
