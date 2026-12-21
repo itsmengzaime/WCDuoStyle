@@ -44,6 +44,23 @@ static const CGFloat WCDLiquidRimAlphaDark = 0.26;
 static const CGFloat WCDLiquidRimAlphaLight = 0.70;
 static const BOOL WCDLiquidMotionGlowEnabled = YES;
 
+/*
+ * 聊天页输入栏「真实背板采样」玻璃（仅 iOS < 26 生效）
+ * ---------------------------------------------------------------------
+ * 微信聊天页的列表停在输入栏上方，输入栏宿主带纯色背景，玻璃只采到
+ * 一片纯色，所以看不到「消息文字在玻璃下滑过」的液态玻璃效果。
+ * 打开后会：让列表延伸到页面底部（内容可从输入栏后方滑过）、底部 inset
+ * 保持覆盖输入栏高度、清掉输入栏链路的不透明背景，并在输入栏上铺一层
+ * 通栏矩形玻璃，由 UIVisualEffectView 实时采样下方真实内容。
+ *
+ * WCDChatTrueGlassEnabled    : 总开关，NO 恢复原来的静态玻璃观感
+ * WCDChatGlassTopOverhang    : 玻璃向上超出的高度，盖住列表与输入栏的缝隙
+ * WCDChatGlassTintScale      : 通栏玻璃染色强度，越小越透（0 完全不染色）
+ */
+static const BOOL WCDChatTrueGlassEnabled = YES;
+static const CGFloat WCDChatGlassTopOverhang = 12.0;
+static const CGFloat WCDChatGlassTintScale = 0.45;
+
 static void WCDRegisterLiquidGlass(id glass);
 static void WCDStartMotionGlow(void);
 
@@ -159,6 +176,8 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 @property (nonatomic, strong) CAShapeLayer *dispersionMaskLayer;
 @property (nonatomic, assign) CGFloat glassCornerRadius;
 @property (nonatomic, assign) BOOL usesNativeGlassEffect;
+@property (nonatomic, assign) BOOL glassSquareCorners;
+@property (nonatomic, assign) CGFloat glassTintScale;
 - (void)updateGlassAppearance;
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
 @end
@@ -172,6 +191,7 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         self.userInteractionEnabled = NO;
         self.backgroundColor = UIColor.clearColor;
         self.clipsToBounds = NO;
+        _glassTintScale = 1.0;
 
         UIVisualEffect *effect = nil;
         if (!WCDIsBelowIOS26()) {
@@ -274,9 +294,15 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
     CGRect bounds = self.bounds;
     if (CGRectIsEmpty(bounds)) return;
 
-    CGFloat radius = self.glassCornerRadius > 0.0
-        ? MIN(self.glassCornerRadius, MIN(bounds.size.width, bounds.size.height) * 0.5)
-        : MIN(bounds.size.width, bounds.size.height) * 0.5;
+    // 通栏玻璃板用直角；其余场景沿用圆角/胶囊
+    CGFloat radius = 0.0;
+    if (self.glassSquareCorners) {
+        radius = 0.0;
+    } else if (self.glassCornerRadius > 0.0) {
+        radius = MIN(self.glassCornerRadius, MIN(bounds.size.width, bounds.size.height) * 0.5);
+    } else {
+        radius = MIN(bounds.size.width, bounds.size.height) * 0.5;
+    }
 
     _clipView.frame = bounds;
     if (_clipView.layer.cornerRadius != radius) {
@@ -310,6 +336,7 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 
     if (!_usesNativeGlassEffect) {
         _tintOverlay.frame = _blurView.bounds;
+        _tintOverlay.alpha = MAX(0.0, MIN(1.0, _glassTintScale));
 
         UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bounds, 0.25, 0.25)
                                                         cornerRadius:radius];
@@ -349,7 +376,7 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
     _bottomReflectLayer.opacity = isDark ? 0.5f : 1.0f;
     [CATransaction commit];
     self.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.layer.shadowOpacity = isDark ? 0.28f : 0.08f;
+    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.28f : 0.08f);
     self.layer.shadowRadius = 7.0;
     self.layer.shadowOffset = CGSizeMake(0.0, 2.0);
 }
@@ -867,6 +894,210 @@ static void WCDHookTabBarLayoutSubviews(id self, SEL selector) {
 static void WCDHookTabBarSetSelectedItem(id self, SEL selector, UITabBarItem *item) {
     ((void (*)(id, SEL, UITabBarItem *))WCDOriginalTabBarSetSelectedItem)(self, selector, item);
     WCDEnhanceTabBar(self);
+}
+
+#pragma mark - Chat Page True Backdrop Glass (iOS < 26)
+
+// 微信聊天页的玻璃此前只能拿到一片纯色背板：列表停在输入栏上方、
+// 输入栏宿主又自带不透明背景。这里把采样链路打通，让滑过的消息文字
+// 真正成为输入栏玻璃的背板内容（仿 iOS 26 的现场采样）。
+
+static const NSInteger WCDChatSheetGlassTag = 0x57435347; // 'WCSG'
+static BOOL WCDAdjustingChatBackdrop = NO;
+static IMP WCDOriginalChatInputLayout;
+
+static UIViewController *WCDChatOwningViewController(UIView *view) {
+    for (UIResponder *responder = view.nextResponder; responder; responder = responder.nextResponder) {
+        if ([responder isKindOfClass:UIViewController.class]) return (UIViewController *)responder;
+    }
+    return nil;
+}
+
+static void WCDChatCollectScrollViews(UIView *view, UIView *skip, NSUInteger depth,
+                                      NSMutableArray<UIScrollView *> *out) {
+    if (!view || depth == 0) return;
+    if (view != skip && [view isKindOfClass:UIScrollView.class] && ![view isKindOfClass:UITextView.class]) {
+        UIScrollView *scroll = (UIScrollView *)view;
+        if (!scroll.hidden && scroll.alpha > 0.01) [out addObject:scroll];
+    }
+    for (UIView *sub in view.subviews) {
+        if (sub == skip) continue;
+        WCDChatCollectScrollViews(sub, skip, depth - 1, out);
+    }
+}
+
+// 聊天页的消息列表：从页面顶部附近开始、占页面大部分高度的纵向滚动视图
+static UIScrollView *WCDChatMessageList(UIView *root, UIView *inputBar) {
+    NSMutableArray<UIScrollView *> *candidates = [NSMutableArray array];
+    WCDChatCollectScrollViews(root, inputBar, 8, candidates);
+    UIScrollView *best = nil;
+    CGFloat bestScore = 0.0;
+    CGFloat rootH = CGRectGetHeight(root.bounds);
+    for (UIScrollView *scroll in candidates) {
+        CGRect rect = [scroll convertRect:scroll.bounds toView:root];
+        if (rect.size.width < 200.0 || rect.size.height < rootH * 0.4) continue;
+        if (rect.origin.y > rootH * 0.45) continue;
+        CGFloat score = rect.size.width * rect.size.height;
+        if ([scroll isKindOfClass:UITableView.class]) score *= 1.5;
+        if (score > bestScore) {
+            bestScore = score;
+            best = scroll;
+        }
+    }
+    return best;
+}
+
+static WCDFauxGlassView *WCDChatExistingSheet(UIView *host) {
+    for (UIView *child in host.subviews) {
+        if ([child isKindOfClass:WCDFauxGlassView.class] && child.tag == WCDChatSheetGlassTag) {
+            return (WCDFauxGlassView *)child;
+        }
+    }
+    return nil;
+}
+
+static void WCDChatClearChainBackgrounds(UIView *view, UIView *stopView, NSUInteger maxDepth) {
+    UIView *current = view;
+    NSUInteger depth = 0;
+    while (current && current != stopView && depth < maxDepth) {
+        UIColor *color = current.backgroundColor;
+        if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02) {
+            current.backgroundColor = UIColor.clearColor;
+        }
+        current = current.superview;
+        depth++;
+    }
+}
+
+// 只处理「铺满宿主、自身没有内容」的纯色背景视图，避免误清有内容的容器
+static void WCDChatClearBackgroundChildren(UIView *host) {
+    CGSize hostSize = host.bounds.size;
+    if (hostSize.width < 1.0 || hostSize.height < 1.0) return;
+    for (UIView *sub in host.subviews) {
+        if ([sub isKindOfClass:WCDFauxGlassView.class] || [sub isKindOfClass:UIVisualEffectView.class]) continue;
+        if (sub.tag == WCDChatSheetGlassTag || sub.tag == WCDFauxGlassTag) continue;
+        if (sub.subviews.count > 1) continue;
+        CGRect rect = sub.frame;
+        if (rect.size.width < hostSize.width - 2.0 || rect.size.height < hostSize.height - 2.0) continue;
+        UIColor *color = sub.backgroundColor;
+        if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02) {
+            sub.backgroundColor = UIColor.clearColor;
+        }
+    }
+}
+
+// 输入框那一行的容器同样清掉底色，让内部胶囊玻璃也采到真实内容
+static void WCDChatClearInputRowBackgrounds(UIView *view, NSUInteger depth) {
+    if (!view || depth == 0) return;
+    if (WCDInputToolViewBarClass && [view isKindOfClass:WCDInputToolViewBarClass]) {
+        UIColor *color = view.backgroundColor;
+        if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02) {
+            view.backgroundColor = UIColor.clearColor;
+        }
+        WCDChatClearBackgroundChildren(view);
+    }
+    for (UIView *sub in view.subviews) {
+        WCDChatClearInputRowBackgrounds(sub, depth - 1);
+    }
+}
+
+static void WCDPrepareChatBackdrop(UIView *inputBar) {
+    // iOS 26+ 有系统 UIGlassEffect，无需这套低版本补齐逻辑
+    if (!WCDChatTrueGlassEnabled || WCDIsBelowIOS26() == NO) return;
+    if (WCDAdjustingChatBackdrop) return;
+    if (!inputBar || inputBar.hidden || inputBar.alpha < 0.01) return;
+    CGSize barSize = inputBar.bounds.size;
+    if (barSize.width < 240.0 || barSize.height < 44.0) return;
+
+    UIViewController *controller = WCDChatOwningViewController(inputBar);
+    UIView *root = controller.view;
+    if (!root || root == inputBar) return;
+    if (![inputBar isDescendantOfView:root]) return;
+
+    UIScrollView *list = WCDChatMessageList(root, inputBar);
+    if (!list) return;
+
+    CGRect barRect = [inputBar convertRect:inputBar.bounds toView:root];
+    CGFloat rootH = CGRectGetHeight(root.bounds);
+    if (barRect.size.height < 1.0 || barRect.origin.y <= 0.0 || barRect.origin.y >= rootH) return;
+
+    WCDAdjustingChatBackdrop = YES;
+    @try {
+        // 1. 列表延伸到页面底部，消息才能从输入栏后方滑过
+        CGRect listRect = [list convertRect:list.bounds toView:root];
+        CGFloat gap = rootH - CGRectGetMaxY(listRect);
+        if (gap > 0.5 && gap < 160.0 && list.superview) {
+            CGRect rootRectInSuper = [root convertRect:root.bounds toView:list.superview];
+            CGRect frame = list.frame;
+            CGFloat delta = CGRectGetMaxY(rootRectInSuper) - CGRectGetMaxY(frame);
+            if (delta > 0.5 && delta < 160.0) {
+                frame.size.height += delta;
+                list.frame = frame;
+            }
+        }
+
+        // 2. 底部 inset 至少覆盖输入栏高度：滚动到底时最后一条仍完整可见
+        CGFloat cover = rootH - CGRectGetMinY(barRect);
+        CGFloat wanted = MAX(cover, list.contentInset.bottom);
+        if (wanted > rootH - 44.0) wanted = rootH - 44.0;
+        if (wanted < 0.0) wanted = 0.0;
+        if (fabs(list.contentInset.bottom - wanted) > 0.5) {
+            UIEdgeInsets inset = list.contentInset;
+            inset.bottom = wanted;
+            list.contentInset = inset;
+            UIEdgeInsets indicator = list.verticalScrollIndicatorInsets;
+            indicator.bottom = wanted;
+            list.verticalScrollIndicatorInsets = indicator;
+        }
+
+        // 3. 清掉输入栏自身与上级容器的不透明背景，让列表成为玻璃背板
+        WCDChatClearChainBackgrounds(inputBar, root, 3);
+        WCDChatClearBackgroundChildren(inputBar);
+        WCDChatClearInputRowBackgrounds(inputBar, 5);
+
+        // 4. 输入栏上铺一层通栏矩形玻璃，实时采样下方滑过的内容
+        if (inputBar.clipsToBounds) inputBar.clipsToBounds = NO;
+        // 玻璃向下至少覆盖到屏幕底部，避免输入栏只做了一行高度时底部留白
+        CGFloat coverHeight = rootH - CGRectGetMinY(barRect);
+        CGFloat sheetHeight = MAX(barSize.height, coverHeight) + WCDChatGlassTopOverhang;
+        CGRect sheetFrame = CGRectMake(0.0, -WCDChatGlassTopOverhang, barSize.width, sheetHeight);
+        if (sheetFrame.size.height < 1.0) return;
+
+        WCDFauxGlassView *sheet = WCDChatExistingSheet(inputBar);
+        if (!sheet) {
+            sheet = [[WCDFauxGlassView alloc] initWithFrame:sheetFrame];
+            sheet.tag = WCDChatSheetGlassTag;
+            sheet.glassSquareCorners = YES;
+            sheet.glassTintScale = WCDChatGlassTintScale;
+            [inputBar insertSubview:sheet atIndex:0];
+        } else {
+            if (!sheet.glassSquareCorners) {
+                sheet.glassSquareCorners = YES;
+                [sheet setNeedsLayout];
+            }
+            if (fabs(sheet.glassTintScale - WCDChatGlassTintScale) > 0.001) {
+                sheet.glassTintScale = WCDChatGlassTintScale;
+                [sheet setNeedsLayout];
+            }
+        }
+        if (!CGRectEqualToRect(sheet.frame, sheetFrame)) {
+            sheet.frame = sheetFrame;
+        }
+        if (inputBar.subviews.firstObject != sheet) {
+            [inputBar sendSubviewToBack:sheet];
+        }
+    } @finally {
+        WCDAdjustingChatBackdrop = NO;
+    }
+}
+
+static void WCDHookChatInputLayoutSubviews(id self, SEL selector) {
+    if (WCDOriginalChatInputLayout) {
+        ((void (*)(id, SEL))WCDOriginalChatInputLayout)(self, selector);
+    }
+    if ([self isKindOfClass:UIView.class]) {
+        WCDPrepareChatBackdrop((UIView *)self);
+    }
 }
 
 #pragma mark - Chat Input Bar Compatibility
@@ -1965,6 +2196,9 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     }
     WCDInputToolViewClass = NSClassFromString(@"MMInputToolView");
     if (WCDInputToolViewClass) {
+        installed += WCDInstallMethod(WCDInputToolViewClass, @selector(layoutSubviews),
+                                      (IMP)WCDHookChatInputLayoutSubviews, &WCDOriginalChatInputLayout,
+                                      @encode(void), 2, NULL);
         installed += WCDInstallMethod(WCDInputToolViewClass, sel_registerName("growTextView:layoutDictationIconView:"),
                                       (IMP)WCDHookLayoutDictationIcon, &WCDOriginalLayoutDictationIcon,
                                       @encode(void), 4, NULL);
