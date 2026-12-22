@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.8
+Version: 1.3.9
 Architecture: iphoneos-arm64
-Description: 1.3.8 聊天输入栏改为悬浮胶囊玻璃：胶囊距离场位移折射 + 通道色散 + 高斯模糊 + 胶囊边光，输入栏内部底色与背景图深度清理，玻璃下消息文字可真实透出
+Description: 1.3.9 输入栏玻璃改为真实折射：采样区向玻璃外扩并把玻璃外侧背景折入边缘，形成向内压缩的折射带；玻璃中部仅轻微模糊保留文字轮廓；折射宽带内强梯度位移 + 通道色散 + 边缘提亮；采样仅光栅化裁剪区并自适应降频
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks

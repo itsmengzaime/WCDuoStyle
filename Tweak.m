@@ -167,18 +167,22 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 
 
 // ===== 1.3.7 采样玻璃参数（对齐 Turrit 1.6.3 的 static-glass / LiquidGlass 视觉） =====
-static const CGFloat WCDSampleGlassBlurRadius = 13.0;      // 点单位高斯模糊半径
+static const CGFloat WCDSampleGlassBlurRadius = 2.4;       // 1.3.9：玻璃主体只做极轻模糊，保留文字轮廓
 static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
-static const CGFloat WCDSampleGlassTintAlphaLight = 0.34;
-static const CGFloat WCDSampleGlassTintAlphaDark = 0.26;
+static const CGFloat WCDSampleGlassTintAlphaLight = 0.16;  // 1.3.9：拉低白膜，避免糊成一片
+static const CGFloat WCDSampleGlassTintAlphaDark = 0.12;
 static const CGFloat WCDSampleGlassRimTopAlpha = 0.62;
 static const CGFloat WCDSampleGlassRimBottomAlpha = 0.16;
 static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
-static const CFTimeInterval WCDSampleGlassScrollInterval = 0.06;
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.028; // 1.3.9：滚动近实时
 
-// ===== 1.3.8：Turrit 式位移折射 + 胶囊形态 =====
-static const CGFloat WCDGlassLensDisplacePt = 16.0;       // 边缘最大位移（pt）
-static const CGFloat WCDGlassLensChroma = 0.20;           // 色散强度
+// ===== 1.3.9：把玻璃「外部」背景折入 + 内侧压缩折射带 =====
+static const CGFloat WCDGlassLensDisplacePt = 22.0;       // 边缘最大位移（pt）
+static const CGFloat WCDGlassLensChroma = 0.26;           // 色散强度
+static const CGFloat WCDGlassSamplePad = 30.0;            // 采样区向玻璃外扩（pt）
+static const CGFloat WCDGlassEdgeWidthPt = 32.0;          // 折射带宽（pt）
+static const CGFloat WCDGlassEdgeBrighten = 12.0;         // 折射带边缘提亮（灰度）
+static double WCDGlassSampleCost = 0.0;                   // 采样耗时移动平均，用于自适应降频
 static const CGFloat WCDGlassCapsuleSideInset = 6.0;      // 胶囊左右内缩
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
 static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
@@ -248,7 +252,8 @@ static inline void WCDGlassSampleBilinear(const unsigned char *buf, size_t w, si
 
 // 1.3.8：胶囊距离场驱动的位移折射（对应 Turrit 的 displacementMap / liquidGlassRadialKernel）
 // 边缘位移最大、中心为 0；R/B 通道位移量不同以产生轻微色散
-static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGFloat strengthPt, CGFloat chroma) {
+static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGRect glassRect, CGFloat strengthPt,
+                                         CGFloat chroma, CGFloat edgeWidthPt) {
     CGImageRef cg = src ? src.CGImage : NULL;
     if (!cg) return src;
     size_t w = CGImageGetWidth(cg);
@@ -278,16 +283,30 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGFloat strengthPt, CGFl
     CGContextSetBlendMode(srcCtx, kCGBlendModeCopy);
     CGContextDrawImage(srcCtx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
 
-    float halfH = (float)h * 0.5f;
-    float radius = halfH;
-    float ax0 = radius;
-    float ax1 = (float)w - radius;
-    if (ax1 <= ax0) {
-        ax0 = ax1 = (float)w * 0.5f;
+    // 1.3.9：玻璃本体在图像中的像素矩形（图像是向外扩过的采样区，玻璃并不贴图边）
+    float gx = (float)(glassRect.origin.x * imgScale);
+    float gy = (float)(glassRect.origin.y * imgScale);
+    float gw = (float)(glassRect.size.width * imgScale);
+    float gh = (float)(glassRect.size.height * imgScale);
+    if (gw < 8.0f || gh < 8.0f || gw > (float)w + 4.0f || gh > (float)h + 4.0f) {
+        gx = 0.0f;
+        gy = 0.0f;
+        gw = (float)w;
+        gh = (float)h;
     }
-    float edgeW = radius * 0.62f;
-    if (edgeW < 4.0f) edgeW = 4.0f;
+    float radius = gh * 0.5f;
+    float halfH = gy + radius;
+    float ax0 = gx + radius;
+    float ax1 = gx + gw - radius;
+    if (ax1 < ax0) {
+        ax0 = ax1 = gx + gw * 0.5f;
+    }
+    float edgeW = (float)(edgeWidthPt * imgScale);
+    // 折射带只占半径的 62%，中部必须留出足够「不位移」的清晰区，否则又变回均匀扭曲
+    if (edgeW > radius * 0.62f) edgeW = radius * 0.62f;
+    if (edgeW < 3.0f) edgeW = 3.0f;
     float chromaF = (float)MAX(0.0, MIN(0.6, chroma));
+    float bright = (float)WCDGlassEdgeBrighten;
     unsigned char px[3][4];
 
     for (size_t y = 0; y < h; y++) {
@@ -301,37 +320,56 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGFloat strengthPt, CGFl
             if (qx > ax1) qx = ax1;
             float dxc = pxc - qx;
             float dist = sqrtf(dxc * dxc + dyc * dyc);
-            float depth = radius - dist;
-            float t = 0.0f;
-            if (depth < edgeW) {
-                t = (edgeW - depth) / edgeW;
-                if (t < 0.0f) t = 0.0f;
-                if (t > 1.0f) t = 1.0f;
-            }
+            float depth = radius - dist;   // >0：在玻璃内部
             unsigned char *dst = row + x * 4;
-            if (t <= 0.0001f) {
+            // 玻璃外部像素与玻璃中部（远离边缘）原样保留：中部不位移、不额外模糊
+            if (depth <= 0.0f || depth >= edgeW) {
                 memcpy(dst, srcBuf + y * rowBytes + x * 4, 4);
                 continue;
             }
-            float amp = strength * powf(t, 1.6f);
+            float t = 1.0f - depth / edgeW;   // 1 = 最外沿，0 = 折射带内边界
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float amp = strength * powf(t, 2.2f);
             float ux = 0.0f;
             float uy = 0.0f;
             if (dist > 0.001f) {
                 ux = dxc / dist;
                 uy = dyc / dist;
             }
-            // 三通道分别向内取样，形成色散
+            // 可用空间限制：位移只会把玻璃「外侧」像素拉进来，超出图像时按比例收敛，避免拉伸条纹
+            float room = 1.0e9f;
+            if (ux > 0.0001f) {
+                room = MIN(room, ((float)w - 1.0f - pxc) / ux);
+            } else if (ux < -0.0001f) {
+                room = MIN(room, pxc / -ux);
+            }
+            if (uy > 0.0001f) {
+                room = MIN(room, ((float)h - 1.0f - py) / uy);
+            } else if (uy < -0.0001f) {
+                room = MIN(room, py / -uy);
+            }
+            if (room < 0.0f) room = 0.0f;
+            if (amp > room) amp = room;
+            // 三通道位移量不同 → 边缘色散
             float amps[3] = {amp * (1.0f + chromaF), amp, amp * (1.0f - chromaF)};
             for (int c = 0; c < 3; c++) {
                 float a = amps[c];
-                float sx = pxc - ux * a - 0.5f;
-                float sy = py - uy * a - 0.5f;
+                if (a > room) a = room;
+                // 1.3.9：朝玻璃外侧取样，边缘才会呈现被压缩的背景带
+                float sx = pxc + ux * a - 0.5f;
+                float sy = py + uy * a - 0.5f;
                 WCDGlassSampleBilinear(srcBuf, w, h, rowBytes, sx, sy, px[c]);
             }
-            dst[0] = px[0][0];
-            dst[1] = px[1][1];
-            dst[2] = px[2][2];
-            dst[3] = srcBuf[y * rowBytes + x * 4 + 3];
+            float lift = bright * t * t;
+            float v0 = (float)px[0][0] + lift;
+            float v1 = (float)px[1][1] + lift;
+            float v2 = (float)px[2][2] + lift;
+            dst[0] = (unsigned char)(v0 > 255.0f ? 255.0f : v0);
+            dst[1] = (unsigned char)(v1 > 255.0f ? 255.0f : v1);
+            dst[2] = (unsigned char)(v2 > 255.0f ? 255.0f : v2);
+            // alpha 取绿色通道的采样 alpha，保持 premultiplied 一致，避免边缘出现亮/暗描边
+            dst[3] = px[1][3];
         }
     }
 
@@ -350,7 +388,8 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGFloat strengthPt, CGFl
 }
 
 // 从视图层级里把矩形区域抓成图，做高斯模糊 + 位移折射后返回；hideView 抓图期间临时隐藏，避免自采样。
-static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource) {
+static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource,
+                                           CGRect glassRectInSource) {
     if (!source || CGRectIsEmpty(rectInSource)) return nil;
     CGRect bounds = source.bounds;
     if (CGRectIsEmpty(bounds)) return nil;
@@ -362,17 +401,20 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (hideView) hideView.hidden = YES;
     UIImage *full = nil;
     @try {
+        // 1.3.9：只光栅化 crop 区域（旧的整表渲染是均匀卡顿的根源之一，列表 bounds 往往几千 pt 高）
         UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
         format.scale = scale;
         format.opaque = NO;
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:bounds format:format];
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:crop format:format];
         full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextTranslateCTM(context.CGContext, -crop.origin.x, -crop.origin.y);
             [source drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
         }];
         if (WCDGlassImageLooksEmpty(full)) full = nil;
         if (!full) {
             // drawViewHierarchy 在合成层上可能返回空图，退回 layer 直接渲染
             full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                CGContextTranslateCTM(context.CGContext, -crop.origin.x, -crop.origin.y);
                 [source.layer renderInContext:context.CGContext];
             }];
             if (WCDGlassImageLooksEmpty(full)) full = nil;
@@ -390,9 +432,15 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         return nil;
     }
 
-    CGRect pxRect = CGRectMake(crop.origin.x * scale, crop.origin.y * scale,
-                               crop.size.width * scale, crop.size.height * scale);
-    CGImageRef sub = CGImageCreateWithImageInRect(full.CGImage, pxRect);
+    // 图像本身已是 crop 区域，无需再偏移裁剪
+    size_t fullW = CGImageGetWidth(full.CGImage);
+    size_t fullH = CGImageGetHeight(full.CGImage);
+    CGRect pxRect = CGRectMake(0, 0, MIN((CGFloat)fullW, crop.size.width * scale),
+                               MIN((CGFloat)fullH, crop.size.height * scale));
+    CGImageRef sub = pxRect.size.width >= crop.size.width * scale - 1.0 &&
+                     pxRect.size.height >= crop.size.height * scale - 1.0
+        ? CGImageCreateWithImageInRect(full.CGImage, pxRect)
+        : CGImageRetain(full.CGImage);
     if (!sub) return nil;
     CIImage *ci = [CIImage imageWithCGImage:sub];
     CGImageRelease(sub);
@@ -413,7 +461,10 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     CGImageRelease(outRef);
     if (!image) return full;
 
-    UIImage *lens = WCDGlassLensDisplaceImage(image, WCDGlassLensDisplacePt, WCDGlassLensChroma);
+    // 1.3.9：把玻璃矩形换算到裁剪图像坐标系，位移以玻璃真实边缘为基准
+    CGRect glassInImage = CGRectOffset(glassRectInSource, -crop.origin.x, -crop.origin.y);
+    UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage, WCDGlassLensDisplacePt,
+                                              WCDGlassLensChroma, WCDGlassEdgeWidthPt);
     WCDSampleGlassOkCount++;
     if (WCDSampleGlassOkCount <= 3 || WCDSampleGlassOkCount % 60 == 0) {
         WCDChatLog([NSString stringWithFormat:@"sample ok count=%d crop=%.0fx%.0f scale=%.1f",
@@ -449,9 +500,11 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 @property (nonatomic, assign) CFTimeInterval lastSampleTime;
 @property (nonatomic, assign) BOOL samplingBackdrop;
 @property (nonatomic, assign) CGRect sampleFrameInGlass;
+@property (nonatomic, assign) CGRect backdropGlassRectInSource;
+@property (nonatomic, assign) CGFloat backdropInset;
 - (void)updateGlassAppearance;
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
-- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect;
+- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect inset:(CGFloat)inset;
 - (void)refreshSampledBackdropForced:(BOOL)forced;
 @end
 
@@ -605,7 +658,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         if (sampleFrame.size.width < 2.0 || sampleFrame.size.height < 2.0) sampleFrame = bounds;
         _sampleView.transform = CGAffineTransformIdentity;
         _sampleView.frame = sampleFrame;
-        _sampleView.layer.cornerRadius = radius;
+        // 1.3.9：外扩采样图整体贴入，圆角交给 clipView 裁切，图像本身不再裁圆角
+        _sampleView.layer.cornerRadius = 0.0;
         _sampleTintView.frame = bounds;
         _sampleTintView.layer.cornerRadius = radius;
         BOOL sampled = self.usesSampledBackdrop && _sampleView.image != nil;
@@ -686,9 +740,9 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     _bottomReflectLayer.opacity = isDark ? 0.5f : 1.0f;
     [CATransaction commit];
     self.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.28f : 0.08f);
-    self.layer.shadowRadius = 7.0;
-    self.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.32f : 0.15f);
+    self.layer.shadowRadius = 12.0;
+    self.layer.shadowOffset = CGSizeMake(0.0, 5.0);
 }
 
 // 高光随设备倾斜移动：重力分量 (-1...1) 映射到渐变方向
@@ -717,7 +771,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     }
 }
 
-- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect {
+- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect inset:(CGFloat)inset {
     if (_backdropScroll && _backdropScroll != scroll) {
         @try {
             [_backdropScroll removeObserver:self forKeyPath:@"contentOffset"];
@@ -726,10 +780,17 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     }
     _backdropRoot = root;
     _backdropRectInRoot = rect;
-    // 1.3.8：记录实际可采区域在玻璃内的位置，避免列表未铺满时图像被拉伸
+    _backdropInset = inset;
+    // 1.3.9：rect 是外扩了 inset 的采样区，玻璃本体在图像内整体偏移 -inset
+    self.backdropGlassRectInSource = CGRectInset(rect, inset, inset);
     CGRect clamped = CGRectIntersection(rect, root.bounds);
     if (!CGRectIsNull(clamped) && clamped.size.width >= 2.0 && clamped.size.height >= 2.0) {
-        self.sampleFrameInGlass = CGRectOffset(clamped, -rect.origin.x, -rect.origin.y);
+        self.sampleFrameInGlass = CGRectMake(-inset + (clamped.origin.x - rect.origin.x),
+                                             -inset + (clamped.origin.y - rect.origin.y),
+                                             clamped.size.width, clamped.size.height);
+        self.backdropGlassRectInSource = CGRectOffset(CGRectInset(rect, inset, inset),
+                                                      -(clamped.origin.x - rect.origin.x),
+                                                      -(clamped.origin.y - rect.origin.y));
     } else {
         self.sampleFrameInGlass = CGRectZero;
     }
@@ -765,10 +826,19 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (!root || CGRectIsEmpty(_backdropRectInRoot)) return;
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval gap = forced ? WCDSampleGlassForceInterval : WCDSampleGlassScrollInterval;
+    if (!forced && WCDGlassSampleCost > 0.014) {
+        CFTimeInterval adaptive = WCDGlassSampleCost * 1.2;
+        if (adaptive > gap) gap = adaptive;
+    }
     if (_lastSampleTime > 0.0 && now - _lastSampleTime < gap) return;
     _lastSampleTime = now;
     _samplingBackdrop = YES;
-    UIImage *image = WCDCaptureSampleGlassImage(root, self, _backdropRectInRoot);
+    CFTimeInterval sampleT0 = CACurrentMediaTime();
+    UIImage *image = WCDCaptureSampleGlassImage(root, self, _backdropRectInRoot,
+                                                _backdropGlassRectInSource);
+    CFTimeInterval sampleCost = CACurrentMediaTime() - sampleT0;
+    WCDGlassSampleCost = WCDGlassSampleCost > 0.0 ? (WCDGlassSampleCost * 0.8 + sampleCost * 0.2)
+                                                 : sampleCost;
     _samplingBackdrop = NO;
     if (!image) return;
     _sampleView.image = image;
@@ -1508,8 +1578,11 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
         // 1.3.7：把消息列表（或根视图）作为采样源，实时抓取输入栏区域内容做玻璃
         sheet.usesSampledBackdrop = YES;
         UIView *sampleSource = list ? (UIView *)list : root;
-        CGRect sampleRect = [sampleSource convertRect:frameInRoot fromView:root];
-        [sheet attachBackdropRoot:sampleSource scroll:list rectInRoot:sampleRect];
+        // 1.3.9：采样区向玻璃四周外扩，边缘折射才能取到玻璃「外部」的真实背景
+        CGFloat samplePad = WCDGlassSamplePad;
+        CGRect paddedInRoot = CGRectInset(frameInRoot, -samplePad, -samplePad);
+        CGRect sampleRect = [sampleSource convertRect:paddedInRoot fromView:root];
+        [sheet attachBackdropRoot:sampleSource scroll:list rectInRoot:sampleRect inset:samplePad];
 
         // 4. 层级修正：玻璃必须在列表之上、输入栏宿主之下
         if ([glassSuper isEqual:root] && host) {
