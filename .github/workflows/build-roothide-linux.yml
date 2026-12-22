@@ -66,7 +66,8 @@ jobs:
           rc=$?
           echo "build exit: $rc"
           if [ -f /tmp/ld.err ]; then echo "=== ld.log ==="; tail -n 40 /tmp/ld.err; fi
-          if [ -f /tmp/clang.err ]; then echo "=== clang.log ==="; tail -n 60 /tmp/clang.err; fi
+          if [ -f /tmp/clang.err ]; then echo "=== clang.err ==="; tail -n 30 /tmp/clang.err; fi
+          if [ -f /tmp/clang.args ]; then echo "=== clang.args ==="; grep -n "shared" /tmp/clang.args | tail -n 2; fi
           find dist -name '*.deb' -exec ls -l {} \; || true
           exit $rc
 
