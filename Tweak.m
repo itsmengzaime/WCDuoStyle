@@ -171,8 +171,6 @@ static const CGFloat WCDSampleGlassBlurRadius = 2.4;       // 1.3.9：玻璃主�
 static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
 static const CGFloat WCDSampleGlassTintAlphaLight = 0.16;  // 1.3.9：拉低白膜，避免糊成一片
 static const CGFloat WCDSampleGlassTintAlphaDark = 0.12;
-static const CGFloat WCDSampleGlassRimTopAlpha = 0.62;
-static const CGFloat WCDSampleGlassRimBottomAlpha = 0.16;
 static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
 static const CFTimeInterval WCDSampleGlassScrollInterval = 0.028; // 1.3.9：滚动近实时
 
