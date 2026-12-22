@@ -10,20 +10,21 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - name: Install toolchain
         run: |
           set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm make git rsync dpkg-dev fakeroot libssl-dev libxml2-dev libz-dev libplist-dev cmake pkg-config xz-utils curl wget zip
-          if ! command -v ldid >/dev/null 2>&1; then
-            sudo apt-get install -y ldid || true
-          fi
+          sudo apt-get install -y clang lld llvm make git rsync dpkg-dev fakeroot \
+            libssl-dev libxml2-dev libz-dev libplist-dev cmake pkg-config xz-utils curl wget zip
           if ! command -v ldid >/dev/null 2>&1; then
             git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid
             sudo make -C /tmp/ldid install
           fi
-          which ldid && ldid -v || true
-          clang --version | head -n 2
+          ldid -v | head -n 1
+          ls /usr/bin/llvm-* | head -n 40
+          ls /usr/bin/ld64.lld /usr/bin/lld 2>/dev/null || true
+
       - name: Install RootHide Theos
         run: |
           set -euo pipefail
@@ -31,6 +32,27 @@ jobs:
           rm -rf "$HOME/theos-roothide/sdks"
           git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
           ls "$HOME/theos-roothide/sdks"
+
+      - name: Prepare linux toolchain
+        run: |
+          set -euxo pipefail
+          TC="$HOME/theos-roothide/toolchain/linux/iphone/bin"
+          mkdir -p "$TC"
+          cd "$TC"
+          ln -sf "$(command -v clang)" clang
+          ln -sf "$(command -v clang++)" clang++
+          LD64="$(command -v ld64.lld || command -v ld.lld || command -v lld)"
+          ln -sf "$LD64" ld
+          ln -sf "$LD64" ld64
+          ln -sf "$LD64" ld64.lld
+          ln -sf "$(command -v ldid)" ldid
+          ln -sf "$(command -v ldid)" ldid2
+          for t in ar ranlib strip nm objdump objcopy install-name-tool lipo otool; do
+            src="$(command -v llvm-$t || true)"
+            if [ -n "$src" ]; then ln -sf "$src" "$t"; fi
+          done
+          ls -l "$TC"
+
       - name: Build roothide
         env:
           WCD_OBFUSCATE: "0"
@@ -40,6 +62,7 @@ jobs:
           chmod +x scripts/build-local.sh
           ./scripts/build-local.sh roothide
           find dist -name '*.deb' -exec ls -l {} \;
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
