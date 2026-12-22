@@ -41,10 +41,10 @@ jobs:
           cd "$TC"
           ln -sf "$(command -v clang)" clang
           ln -sf "$(command -v clang++)" clang++
-          LD64="$(command -v ld64.lld || command -v ld.lld || command -v lld)"
-          ln -sf "$LD64" ld
-          ln -sf "$LD64" ld64
-          ln -sf "$LD64" ld64.lld
+          cp "$GITHUB_WORKSPACE/scripts/ldwrap.sh" "$TC/ld"
+          chmod +x "$TC/ld"
+          ln -sf ld ld64
+          ln -sf ld ld64.lld
           ln -sf "$(command -v ldid)" ldid
           ln -sf "$(command -v ldid)" ldid2
           for t in ar ranlib strip nm objdump objcopy install-name-tool lipo otool; do
@@ -60,7 +60,12 @@ jobs:
           set -euo pipefail
           export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
           chmod +x scripts/build-local.sh
+          set +e
           ./scripts/build-local.sh roothide
+          rc=$?
+          echo "build exit: $rc"
+          if [ -f /tmp/ld.err ]; then echo "=== ld.log ==="; tail -n 60 /tmp/ld.err; fi
+          exit $rc
           find dist -name '*.deb' -exec ls -l {} \;
 
       - uses: actions/upload-artifact@v4
