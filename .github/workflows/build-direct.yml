@@ -37,16 +37,17 @@ jobs:
           for arch in arm64 arm64e; do
             clang -target "$arch-apple-ios15.0" -isysroot "$SDK" \
               -fobjc-arc -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations \
-              -dynamiclib --ld-path=/usr/bin/ld64.lld \
+              -c Tweak.m -o "Tweak.$arch.o"
+            ld64.lld -arch "$arch" -platform_version ios 15.0.0 15.0.0 -dylib \
+              -syslibroot "$SDK" \
               -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
-              -Wl,-rpath,@loader_path/.jbroot/Library/Frameworks \
-              -Wl,-rpath,@loader_path/.jbroot/usr/lib \
+              -rpath @loader_path/.jbroot/Library/Frameworks \
+              -rpath @loader_path/.jbroot/usr/lib \
               -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
-              -o "WCDuoStyle.$arch.dylib" Tweak.m
+              -lobjc -o "WCDuoStyle.$arch.dylib" "Tweak.$arch.o"
           done
-          llvm-lipo-18 -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib || lipo -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib
+          llvm-lipo -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib
           ldid -S WCDuoStyle.dylib
-          llvm-otool-18 -arch all -l WCDuoStyle.dylib | grep -E "platform|version" | head -n 20 || true
           ls -l WCDuoStyle.dylib
 
       - name: Package deb
