@@ -32,7 +32,7 @@ jobs:
       - name: Compile dylib
         run: |
           set -euxo pipefail
-          SDK="$(ls -d "$HOME"/sdks/iPhoneOS*.sdk | tail -n 1)"
+          SDK="$(ls -d "$HOME"/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)"
           echo "SDK=$SDK"
           for arch in arm64 arm64e; do
             clang -target "$arch-apple-ios15.0" -isysroot "$SDK" \
