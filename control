@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.11
+Version: 1.3.12
 Architecture: iphoneos-arm64
-Description: 1.3.11 fix square translucent shadow block around chat navigation bar buttons: clear layer shadows, borders, square background images and translucent square fills on UINavigationBar and its button bar stack, round the padded nav button frames, no more square plaque behind back / more icons
+Description: 1.3.12 remove the leftover round translucent plaque and its drop shadow behind chat navigation bar back / more icons: navigation bar item views no longer get a faux glass backing layer, and any previously attached glass layer plus its layer shadow, border and translucent fill are stripped and hidden
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks

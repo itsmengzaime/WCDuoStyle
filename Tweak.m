@@ -1179,29 +1179,20 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
 
     barItem.clipsToBounds = NO;
 
-    // Keep glass within bounds so highlight and swipe-back animations stay unclipped.
-    if (bounds.size.width >= 35.0 && bounds.size.height >= 35.0) {
-        WCDAttachFauxGlass(barItem, bounds, MIN(bounds.size.width, bounds.size.height) * 0.5);
-        for (UIView *sub in barItem.subviews) {
-            if (sub.tag == WCDFauxGlassTag || sub.hidden) continue;
-            NSString *sCls = NSStringFromClass(sub.class);
-            if ([sCls containsString:@"Badge"] || [sCls containsString:@"RedDot"]) continue;
-            CGRect sf = sub.frame;
-            if (sf.size.width < 14.0 && sf.size.height < 14.0) continue; // Skip corner indicators
-            if (sf.size.width > 0 && sf.size.height > 0 &&
-                (sf.size.width < bounds.size.width - 1.0 || sf.size.height < bounds.size.height - 1.0)) {
-                sf.origin.x = floor((bounds.size.width - sf.size.width) * 0.5);
-                sf.origin.y = floor((bounds.size.height - sf.size.height) * 0.5);
-                if (!CGRectEqualToRect(sub.frame, sf)) sub.frame = sf;
-            }
-        }
-    } else {
-        CGFloat pillH = 36.0;
-        CGFloat pillW = (bounds.size.width <= 28.0) ? 36.0 : (bounds.size.width + 16.0);
-        CGRect pillFrame = CGRectMake(floor((bounds.size.width - pillW) * 0.5),
-                                      floor((bounds.size.height - pillH) * 0.5),
-                                      pillW, pillH);
-        WCDAttachFauxGlass(barItem, pillFrame, pillH * 0.5);
+    // 1.3.12：导航按钮上那层仿玻璃圆底板（外加系统投影）就是残留的"方块/阴影"，
+    // 这里不再给导航按钮挂玻璃，并把旧版本已经挂上的那层撤掉
+    UIView *staleGlass = [barItem viewWithTag:WCDFauxGlassTag];
+    if ([staleGlass isKindOfClass:WCDFauxGlassView.class]) [staleGlass removeFromSuperview];
+    barItem.layer.shadowOpacity = 0.0f;
+    barItem.layer.shadowRadius = 0.0f;
+    barItem.layer.shadowOffset = CGSizeZero;
+    barItem.layer.shadowPath = NULL;
+    barItem.layer.shadowColor = NULL;
+    if (barItem.layer.borderWidth > 0.0f) barItem.layer.borderWidth = 0.0f;
+    UIColor *barBgColor = barItem.backgroundColor;
+    if ([barBgColor isKindOfClass:UIColor.class] && CGColorGetAlpha(barBgColor.CGColor) > 0.02) {
+        barItem.backgroundColor = UIColor.clearColor;
+        if (barItem.layer.backgroundColor) barItem.layer.backgroundColor = NULL;
     }
 }
 
@@ -1471,8 +1462,13 @@ static UINavigationBar *WCDNavigationBar(UIViewController *controller);
 static void WCDClearNavBarChrome(UIView *view, NSUInteger depth) {
     if (!view || depth == 0) return;
     for (UIView *sub in view.subviews) {
-        if (sub.tag == WCDChatSheetGlassTag || sub.tag == WCDFauxGlassTag) continue;
-        if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
+        if (sub.tag == WCDChatSheetGlassTag) continue;
+        // 1.3.12：导航按钮上的仿玻璃圆底板自身带投影，就是那块"阴影"，直接熄掉
+        if ([sub isKindOfClass:WCDFauxGlassView.class] || sub.tag == WCDFauxGlassTag) {
+            sub.hidden = YES;
+            sub.alpha = 0.0;
+            continue;
+        }
         if (sub.hidden || sub.alpha < 0.01) continue;
         CALayer *navLayer = sub.layer;
         if (navLayer.shadowOpacity > 0.0f || navLayer.shadowPath != NULL || navLayer.shadowRadius > 0.0f) {
