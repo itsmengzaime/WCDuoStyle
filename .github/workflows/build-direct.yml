@@ -1,0 +1,109 @@
+name: build-direct
+
+on:
+  workflow_dispatch:
+
+jobs:
+  roothide:
+    name: roothide-direct
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm make git dpkg-dev libssl-dev libxml2-dev libz-dev libplist-dev xz-utils
+          if ! command -v ldid >/dev/null 2>&1; then
+            git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            sudo make -C /tmp/ldid install
+          fi
+          clang --version | head -n 2
+          ls /usr/bin/ld64.lld
+
+      - name: Fetch iOS SDK
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
+          ls "$HOME/sdks"
+
+      - name: Compile dylib
+        run: |
+          set -euxo pipefail
+          SDK="$(ls -d "$HOME"/sdks/iPhoneOS*.sdk | tail -n 1)"
+          echo "SDK=$SDK"
+          for arch in arm64 arm64e; do
+            clang -target "$arch-apple-ios15.0" -isysroot "$SDK" \
+              -fobjc-arc -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations \
+              -dynamiclib --ld-path=/usr/bin/ld64.lld \
+              -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
+              -Wl,-rpath,@loader_path/.jbroot/Library/Frameworks \
+              -Wl,-rpath,@loader_path/.jbroot/usr/lib \
+              -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
+              -o "WCDuoStyle.$arch.dylib" Tweak.m
+          done
+          llvm-lipo-18 -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib || lipo -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib
+          ldid -S WCDuoStyle.dylib
+          llvm-otool-18 -arch all -l WCDuoStyle.dylib | grep -E "platform|version" | head -n 20 || true
+          ls -l WCDuoStyle.dylib
+
+      - name: Package deb
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, gzip, lzma, tarfile, time, os, re
+          ver = "0.0.0"
+          ctrl = open("control", encoding="utf-8-sig").read().replace("\r\n", "\n")
+          m = re.search(r"^Version:\s*(.+)$", ctrl, re.M)
+          if m: ver = m.group(1).strip()
+          lines = []
+          for line in ctrl.splitlines():
+              if line.startswith("Architecture:"):
+                  line = "Architecture: iphoneos-arm64e"
+              if line.startswith("Version:"):
+                  line = "Version: " + ver
+              lines.append(line)
+          control_text = "\n".join(lines).rstrip() + "\n"
+          def add_dir(tf, name):
+              ti = tarfile.TarInfo(name); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; ti.mtime = int(time.time())
+              tf.addfile(ti)
+          def add_file(tf, name, data, mode=0o644):
+              ti = tarfile.TarInfo(name); ti.size = len(data); ti.mode = mode; ti.mtime = int(time.time())
+              tf.addfile(ti, io.BytesIO(data))
+          # control.tar.gz
+          cbuf = io.BytesIO()
+          with tarfile.open(fileobj=cbuf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
+              add_dir(tf, "./")
+              add_file(tf, "./control", control_text.encode())
+          # data.tar.lzma
+          dbuf = io.BytesIO()
+          with tarfile.open(fileobj=dbuf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+              add_dir(tf, "./")
+              add_dir(tf, "./Library")
+              add_dir(tf, "./Library/MobileSubstrate")
+              add_dir(tf, "./Library/MobileSubstrate/DynamicLibraries")
+              add_file(tf, "./Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib", open("WCDuoStyle.dylib","rb").read(), 0o755)
+              add_file(tf, "./Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.plist", open("WCDuoStyle.plist","rb").read())
+          data_lzma = lzma.compress(dbuf.getvalue(), format=lzma.FORMAT_ALONE)
+          # ar archive
+          def ar_member(name, data):
+              pad = b"\n" if len(data) % 2 else b""
+              hdr = "%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (name, str(int(time.time())), "0", "0", "100644", len(data))
+              return hdr.encode() + data + pad
+          out = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.gz", cbuf.getvalue()) + ar_member("data.tar.lzma", data_lzma)
+          os.makedirs("dist", exist_ok=True)
+          path = "dist/WCDuoStyle_%s_roothide.deb" % ver
+          open(path, "wb").write(out)
+          print("wrote", path, len(out))
+          print(control_text)
+          PY
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WCDuoStyle-direct-deb
+          path: dist/**/*.deb
+          if-no-files-found: warn
