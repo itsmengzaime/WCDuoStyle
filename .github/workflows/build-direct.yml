@@ -39,12 +39,13 @@ jobs:
               -fobjc-arc -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations \
               -c Tweak.m -o "Tweak.$arch.o"
             ld64.lld -arch "$arch" -platform_version ios 15.0.0 15.0.0 -dylib \
-              -syslibroot "$SDK" \
+              -syslibroot "$SDK" -L"$SDK/usr/lib" -F"$SDK/System/Library/Frameworks" \
               -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
               -rpath @loader_path/.jbroot/Library/Frameworks \
               -rpath @loader_path/.jbroot/usr/lib \
               -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
-              -lobjc -o "WCDuoStyle.$arch.dylib" "Tweak.$arch.o"
+              -framework CoreFoundation -framework CoreGraphics \
+              -lSystem -lobjc -o "WCDuoStyle.$arch.dylib" "Tweak.$arch.o"
           done
           llvm-lipo -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib
           ldid -S WCDuoStyle.dylib
