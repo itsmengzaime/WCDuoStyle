@@ -57,10 +57,12 @@ jobs:
       - name: Build roothide
         env:
           WCD_OBFUSCATE: "0"
+          _THEOS_VERBOSE: "1"
         run: |
           set -euo pipefail
           export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
           export SDKROOT="$(ls -d "$HOME"/theos-roothide/sdks/iPhoneOS*.sdk | head -n 1)"
+          export TARGET_CC="$HOME/theos-roothide/toolchain/linux/iphone/bin/clang"
           echo "SDKROOT=$SDKROOT"
           chmod +x scripts/build-local.sh
           set +e
