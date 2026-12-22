@@ -658,8 +658,9 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         if (sampleFrame.size.width < 2.0 || sampleFrame.size.height < 2.0) sampleFrame = bounds;
         _sampleView.transform = CGAffineTransformIdentity;
         _sampleView.frame = sampleFrame;
-        // 1.3.9：外扩采样图整体贴入，圆角交给 clipView 裁切，图像本身不再裁圆角
-        _sampleView.layer.cornerRadius = 0.0;
+        // 1.3.10：采样图自身也跟随胶囊圆角裁切，双重保险，杜绝方角/方形阴影边缘
+        _sampleView.layer.cornerRadius = radius;
+        _sampleView.clipsToBounds = YES;
         _sampleTintView.frame = bounds;
         _sampleTintView.layer.cornerRadius = radius;
         BOOL sampled = self.usesSampledBackdrop && _sampleView.image != nil;
@@ -740,9 +741,10 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     _bottomReflectLayer.opacity = isDark ? 0.5f : 1.0f;
     [CATransaction commit];
     self.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.32f : 0.15f);
-    self.layer.shadowRadius = 12.0;
-    self.layer.shadowOffset = CGSizeMake(0.0, 5.0);
+    // 1.3.10：阴影过重会在玻璃下沿压出方形硬边，改为柔和贴地投影
+    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.20f : 0.09f);
+    self.layer.shadowRadius = 9.0;
+    self.layer.shadowOffset = CGSizeMake(0.0, 3.0);
 }
 
 // 高光随设备倾斜移动：重力分量 (-1...1) 映射到渐变方向
@@ -1461,19 +1463,59 @@ static void WCDChatClearPlainBackgrounds(UIView *view, CGSize barSize, NSUIntege
             continue;
         }
         if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
+        // 1.3.10：表情面板/滚动容器整棵跳过，避免误伤内容
+        if ([sub isKindOfClass:UIScrollView.class] && ![sub isKindOfClass:UITextView.class]) continue;
+        CALayer *subLayer = sub.layer;
+        // 1.3.10：微信输入栏里的方形底块常带图层阴影/描边，白底被清掉后这些方形阴影裸露出来，
+        // 就表现为图标下方那块"很明显的正方形边缘、像是阴影"
+        if (subLayer.shadowOpacity > 0.0f || subLayer.shadowPath != NULL || subLayer.shadowRadius > 0.0f) {
+            subLayer.shadowOpacity = 0.0f;
+            subLayer.shadowRadius = 0.0f;
+            subLayer.shadowOffset = CGSizeZero;
+            subLayer.shadowPath = NULL;
+            subLayer.shadowColor = NULL;
+        }
+        if (subLayer.borderWidth > 0.0f) subLayer.borderWidth = 0.0f;
+
         BOOL holdsContent = WCDChatHoldsContent(sub);
+        UIColor *subColor = sub.backgroundColor;
+        BOOL hasColor = [subColor isKindOfClass:UIColor.class] && CGColorGetAlpha(subColor.CGColor) > 0.02;
         if (!holdsContent) {
-            UIColor *color = sub.backgroundColor;
-            if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02) {
+            if (hasColor) sub.backgroundColor = UIColor.clearColor;
+            if (subLayer.backgroundColor) subLayer.backgroundColor = NULL;
+        } else if (hasColor) {
+            // 图标/文字保留，但半透明方形底色必须去掉；不透明实心按钮（如发送键）保留
+            if (CGColorGetAlpha(subColor.CGColor) < 0.85) {
                 sub.backgroundColor = UIColor.clearColor;
+                if (subLayer.backgroundColor) subLayer.backgroundColor = NULL;
             }
-            if (sub.layer.backgroundColor) sub.layer.backgroundColor = NULL;
+        }
+        if ([sub isKindOfClass:UIButton.class]) {
+            // 1.3.10：按钮的方形底图（backgroundImage）是图标下方那块方形的常见来源
+            UIButton *wcdButton = (UIButton *)sub;
+            [wcdButton setBackgroundImage:nil forState:UIControlStateNormal];
+            [wcdButton setBackgroundImage:nil forState:UIControlStateHighlighted];
+            [wcdButton setBackgroundImage:nil forState:UIControlStateSelected];
+            [wcdButton setBackgroundImage:nil forState:UIControlStateDisabled];
         }
         // 输入栏的通栏背景图（常见于 MMInputToolView 的 backgroundView）
         if ([sub isKindOfClass:UIImageView.class] && barSize.width > 1.0) {
             CGRect rect = [sub convertRect:sub.bounds toView:view];
             if (rect.size.width >= barSize.width * 0.5 && rect.size.height >= 20.0) {
                 ((UIImageView *)sub).image = nil;
+            } else {
+                NSString *imgCls = NSStringFromClass(sub.class);
+                NSString *superCls = NSStringFromClass(sub.superview.class);
+                NSArray<NSString *> *chromeKeys = @[@"Background", @"Bg", @"Shadow", @"Mask", @"Highlight"];
+                BOOL chromeLike = NO;
+                for (NSString *key in chromeKeys) {
+                    if ([imgCls rangeOfString:key options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                        [superCls rangeOfString:key options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        chromeLike = YES;
+                        break;
+                    }
+                }
+                if (chromeLike) ((UIImageView *)sub).image = nil;
             }
         }
         WCDChatClearPlainBackgrounds(sub, barSize, depth - 1);
@@ -1534,6 +1576,11 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
         // 1. 输入栏及上级容器透明，玻璃才有内容可采
         WCDChatClearBackgroundsUp(inputBar, root);
         WCDChatClearPlainBackgrounds(inputBar, barRect.size, 8);
+        // 1.3.10：加号/搜索等图标有时挂在输入栏的宿主容器上，宿主也要一起扁平化
+        UIView *barSuper = inputBar.superview;
+        if (barSuper && barSuper != root && ![barSuper isKindOfClass:UIScrollView.class]) {
+            WCDChatClearPlainBackgrounds(barSuper, barRect.size, 2);
+        }
         if (inputBar.clipsToBounds) inputBar.clipsToBounds = NO;
 
         // 2. 列表延伸到输入栏下方，并保证滚动到底时最后一条完整可见
