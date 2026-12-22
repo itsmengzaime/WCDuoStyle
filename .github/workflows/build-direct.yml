@@ -61,6 +61,8 @@ jobs:
           if m: ver = m.group(1).strip()
           lines = []
           for line in ctrl.splitlines():
+              if line.startswith("Package:") and not line.strip().endswith(".roothide"):
+                  line = line.rstrip() + ".roothide"
               if line.startswith("Architecture:"):
                   line = "Architecture: iphoneos-arm64e"
               if line.startswith("Version:"):
