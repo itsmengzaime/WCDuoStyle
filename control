@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.6
+Version: 1.3.7
 Architecture: iphoneos-arm64
-Description: 应用微信风格，iOS 26+ 发布自研风格，低版本内置自编译微信风格。1.3.6 重做聊天页输入栏的玻璃采样：玻璃移到输入栏宿主层、模糊强度拉满不再被 alpha 削弱、输入栏全链路透明并逐级把消息列表拉到屏幕底部，消息文字滑过时会被真实模糊；新增 /var/jb/tmp/wcduostyle_chat.log 诊断日志。
+Description: 1.3.7 聊天输入栏采样玻璃（快照+高斯模糊+折射放大+边缘高光），修复 1.3.6 系统模糊失效
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks

@@ -42,7 +42,7 @@ jobs:
             -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
             -rpath @loader_path/.jbroot/Library/Frameworks \
             -rpath @loader_path/.jbroot/usr/lib \
-            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion -framework CoreImage \
             -framework CoreFoundation -framework CoreGraphics \
             -lSystem -lobjc -o WCDuoStyle.dylib Tweak.arm64.o
           ldid -S WCDuoStyle.dylib

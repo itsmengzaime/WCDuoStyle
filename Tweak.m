@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
 #import <objc/message.h>
 #import "RuntimeHook.h"
 #import "TopInsetMath.h"
@@ -164,7 +165,79 @@ static __thread BOOL WCDMeasuringStatus;
 static IMP WCDOriginalStatus, WCDOriginalContent, WCDOriginalSafeTop;
 static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 
+
+// ===== 1.3.7 采样玻璃参数（对齐 Turrit 1.6.3 的 static-glass / LiquidGlass 视觉） =====
+static const CGFloat WCDSampleGlassBlurRadius = 17.0;      // 点单位高斯模糊半径
+static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
+static const CGFloat WCDSampleGlassTintAlphaLight = 0.34;
+static const CGFloat WCDSampleGlassTintAlphaDark = 0.26;
+static const CGFloat WCDSampleGlassRimTopAlpha = 0.62;
+static const CGFloat WCDSampleGlassRimBottomAlpha = 0.16;
+static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.11;
+
+static CIContext *WCDSampleGlassContext(void) {
+    static CIContext *ctx = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ctx = [CIContext contextWithOptions:nil];
+    });
+    return ctx;
+}
+
+// 从视图层级里把矩形区域抓成图，做高斯模糊后返回；hideView 抓图期间临时隐藏，避免自采样。
+static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource) {
+    if (!source || CGRectIsEmpty(rectInSource)) return nil;
+    CGRect bounds = source.bounds;
+    if (CGRectIsEmpty(bounds)) return nil;
+    CGRect crop = CGRectIntersection(rectInSource, bounds);
+    if (CGRectIsNull(crop) || crop.size.width < 1.0 || crop.size.height < 1.0) return nil;
+
+    CGFloat scale = MIN(UIScreen.mainScreen.scale, 2.0);
+    BOOL oldHidden = hideView ? hideView.hidden : NO;
+    if (hideView) hideView.hidden = YES;
+    UIImage *full = nil;
+    @try {
+        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+        format.scale = scale;
+        format.opaque = NO;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:bounds format:format];
+        full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            [source drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
+        }];
+    } @catch (NSException *exception) {
+        full = nil;
+    } @finally {
+        if (hideView) hideView.hidden = oldHidden;
+    }
+    if (!full || !full.CGImage) return nil;
+
+    CGRect pxRect = CGRectMake(crop.origin.x * scale, crop.origin.y * scale,
+                               crop.size.width * scale, crop.size.height * scale);
+    CGImageRef sub = CGImageCreateWithImageInRect(full.CGImage, pxRect);
+    if (!sub) return nil;
+    CIImage *ci = [CIImage imageWithCGImage:sub];
+    CGImageRelease(sub);
+    if (!ci) return nil;
+
+    CIImage *clamped = [ci imageByClampingToExtent];
+    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+    if (!blur) return full;
+    [blur setValue:clamped forKey:kCIInputImageKey];
+    [blur setValue:@(WCDSampleGlassBlurRadius * scale) forKey:kCIInputRadiusKey];
+    CIImage *blurred = blur.outputImage;
+    if (!blurred) return full;
+    CIImage *cropped = [blurred imageByCroppingToRect:ci.extent];
+
+    CGImageRef outRef = [WCDSampleGlassContext() createCGImage:cropped fromRect:ci.extent];
+    if (!outRef) return full;
+    UIImage *image = [UIImage imageWithCGImage:outRef scale:scale orientation:UIImageOrientationUp];
+    CGImageRelease(outRef);
+    return image ?: full;
+}
+
 #pragma mark - Glass Surface
+
 
 @interface WCDFauxGlassView : UIView
 @property (nonatomic, strong) UIView *clipView;
@@ -180,8 +253,19 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 @property (nonatomic, assign) BOOL glassSquareCorners;
 @property (nonatomic, assign) CGFloat glassTintScale;
 @property (nonatomic, assign) BOOL glassFullBlur;
+// 1.3.7 采样玻璃
+@property (nonatomic, strong) UIImageView *sampleView;
+@property (nonatomic, strong) UIView *sampleTintView;
+@property (nonatomic, assign) BOOL usesSampledBackdrop;
+@property (nonatomic, weak) UIView *backdropRoot;
+@property (nonatomic, weak) UIScrollView *backdropScroll;
+@property (nonatomic, assign) CGRect backdropRectInRoot;
+@property (nonatomic, assign) CFTimeInterval lastSampleTime;
+@property (nonatomic, assign) BOOL samplingBackdrop;
 - (void)updateGlassAppearance;
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
+- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect;
+- (void)refreshSampledBackdropForced:(BOOL)forced;
 @end
 
 @implementation WCDFauxGlassView
@@ -226,6 +310,27 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         _blurView.alpha = WCDFauxGlassOpacity;
         _blurView.layer.cornerCurve = kCACornerCurveContinuous;
         [_clipView addSubview:_blurView];
+
+        // 1.3.7：采样玻璃层（真实抓取下层内容 + 高斯模糊），替代系统 UIVisualEffectView 的失效模糊
+        _sampleView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _sampleView.userInteractionEnabled = NO;
+        _sampleView.contentMode = UIViewContentModeScaleAspectFill;
+        _sampleView.clipsToBounds = YES;
+        _sampleView.hidden = YES;
+        _sampleView.layer.cornerCurve = kCACornerCurveContinuous;
+        [_clipView insertSubview:_sampleView aboveSubview:_blurView];
+
+        _sampleTintView = [[UIView alloc] initWithFrame:CGRectZero];
+        _sampleTintView.userInteractionEnabled = NO;
+        _sampleTintView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithWhite:0.10 alpha:WCDSampleGlassTintAlphaDark];
+            }
+            return [UIColor colorWithWhite:0.96 alpha:WCDSampleGlassTintAlphaLight];
+        }];
+        _sampleTintView.layer.cornerCurve = kCACornerCurveContinuous;
+        _sampleTintView.hidden = YES;
+        [_clipView insertSubview:_sampleTintView aboveSubview:_sampleView];
 
         if (!_usesNativeGlassEffect) {
             _tintOverlay = [[UIView alloc] initWithFrame:CGRectZero];
@@ -307,11 +412,24 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
     }
 
     _clipView.frame = bounds;
+    if (_sampleView) {
+        _sampleView.frame = bounds;
+        _sampleView.layer.cornerRadius = radius;
+        _sampleTintView.frame = bounds;
+        _sampleTintView.layer.cornerRadius = radius;
+        BOOL sampled = self.usesSampledBackdrop && _sampleView.image != nil;
+        _sampleView.transform = sampled ? CGAffineTransformMakeScale(WCDSampleGlassRefractionScale,
+                                                                     WCDSampleGlassRefractionScale)
+                                        : CGAffineTransformIdentity;
+        _sampleView.hidden = !sampled;
+        _sampleTintView.hidden = !sampled;
+    }
     if (_clipView.layer.cornerRadius != radius) {
         _clipView.layer.cornerRadius = radius;
     }
 
-    _blurView.alpha = self.glassFullBlur ? 1.0 : WCDFauxGlassOpacity;
+    BOOL sampledNow = self.usesSampledBackdrop && _sampleView.image != nil;
+    _blurView.alpha = sampledNow ? 0.0 : (self.glassFullBlur ? 1.0 : WCDFauxGlassOpacity);
     CGFloat refraction = self.glassFullBlur ? 1.0 : WCDLiquidRefractionScale;
     if (refraction < 1.0001) refraction = 1.0;
     _blurView.transform = CGAffineTransformIdentity;
@@ -397,6 +515,72 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
     _dispersionLayer.startPoint = CGPointMake(0.5 - dx * 0.7, 0.08);
     _dispersionLayer.endPoint = CGPointMake(0.5 + dx * 0.7, 0.92);
     [CATransaction commit];
+}
+
+
+#pragma mark - Sampled Backdrop (Turrit-style)
+
+- (void)dealloc {
+    if (_backdropScroll) {
+        @try {
+            [_backdropScroll removeObserver:self forKeyPath:@"contentOffset"];
+        } @catch (NSException *exception) {
+        }
+    }
+}
+
+- (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect {
+    if (_backdropScroll && _backdropScroll != scroll) {
+        @try {
+            [_backdropScroll removeObserver:self forKeyPath:@"contentOffset"];
+        } @catch (NSException *exception) {
+        }
+    }
+    _backdropRoot = root;
+    _backdropRectInRoot = rect;
+    if (_backdropScroll != scroll) {
+        _backdropScroll = scroll;
+        if (scroll) {
+            @try {
+                [scroll addObserver:self
+                         forKeyPath:@"contentOffset"
+                            options:NSKeyValueObservingOptionNew
+                            context:NULL];
+            } @catch (NSException *exception) {
+            }
+        }
+    }
+    [self refreshSampledBackdropForced:YES];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if ([keyPath isEqualToString:@"contentOffset"]) {
+        [self refreshSampledBackdropForced:NO];
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)refreshSampledBackdropForced:(BOOL)forced {
+    if (!self.usesSampledBackdrop || _samplingBackdrop) return;
+    UIView *root = _backdropRoot;
+    if (!root || CGRectIsEmpty(_backdropRectInRoot)) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval gap = forced ? WCDSampleGlassForceInterval : WCDSampleGlassScrollInterval;
+    if (_lastSampleTime > 0.0 && now - _lastSampleTime < gap) return;
+    _lastSampleTime = now;
+    _samplingBackdrop = YES;
+    UIImage *image = WCDCaptureSampleGlassImage(root, self, _backdropRectInRoot);
+    _samplingBackdrop = NO;
+    if (!image) return;
+    _sampleView.image = image;
+    _sampleView.hidden = NO;
+    _sampleTintView.hidden = NO;
+    _blurView.alpha = 0.0;
+    [self setNeedsLayout];
 }
 
 @end
@@ -1090,6 +1274,11 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
 
         CGRect sheetFrame = [glassSuper convertRect:frameInRoot fromView:root];
         if (!CGRectEqualToRect(sheet.frame, sheetFrame)) sheet.frame = sheetFrame;
+        // 1.3.7：把消息列表（或根视图）作为采样源，实时抓取输入栏区域内容做玻璃
+        sheet.usesSampledBackdrop = YES;
+        UIView *sampleSource = list ? (UIView *)list : root;
+        CGRect sampleRect = [sampleSource convertRect:frameInRoot fromView:root];
+        [sheet attachBackdropRoot:sampleSource scroll:list rectInRoot:sampleRect];
 
         // 4. 层级修正：玻璃必须在列表之上、输入栏宿主之下
         if ([glassSuper isEqual:root] && host) {
