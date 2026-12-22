@@ -21,7 +21,7 @@ jobs:
             git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid
             sudo make -C /tmp/ldid install
           fi
-          ldid -v | head -n 1
+          ldid -v >/dev/null 2>&1 || true
           ls /usr/bin/llvm-* | head -n 40
           ls /usr/bin/ld64.lld /usr/bin/lld 2>/dev/null || true
 
