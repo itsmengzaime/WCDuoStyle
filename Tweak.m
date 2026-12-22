@@ -1130,15 +1130,28 @@ static BOOL WCDNavItemHasTextTitle(UIView *view) {
     return NO;
 }
 
+// 1.3.11：padding 后的导航按钮若是直角，系统的半透明底色/阴影就会露出一块正方形；
+// 这里把按钮本身裁成圆角，方块底色才不会再露出直角边
+static void WCDRoundNavButtonFrame(UIView *view, CGSize size) {
+    if (!view || size.height < 1.0) return;
+    CGFloat side = MIN(size.width, size.height);
+    if (side < 8.0) return;
+    view.layer.cornerRadius = side * 0.5;
+    if (@available(iOS 13.0, *)) view.layer.cornerCurve = kCACornerCurveContinuous;
+    view.clipsToBounds = YES;
+}
+
 static CGSize WCDPadNavButtonSize(UIView *view, CGSize orig) {
     if (!WCDIsInsideNavigationButtonBar(view)) return orig;
     NSString *cls = NSStringFromClass(view.class);
     if ([cls containsString:@"TitleView"]) return orig;
     if (orig.width < 8.0 || orig.height < 12.0 || orig.width > 120.0) return orig;
     if (!WCDNavItemHasTextTitle(view) && orig.width <= 48.0) {
+        WCDRoundNavButtonFrame(view, CGSizeMake(36.0, 36.0));
         return CGSizeMake(36.0, 36.0);
     }
     CGFloat w = MAX(36.0, orig.width + 12.0);
+    WCDRoundNavButtonFrame(view, CGSizeMake(w, 36.0));
     return CGSizeMake(w, 36.0);
 }
 
@@ -1451,6 +1464,56 @@ static BOOL WCDChatHoldsContent(UIView *view) {
     return NO;
 }
 
+static UINavigationBar *WCDNavigationBar(UIViewController *controller);
+
+// 1.3.11：聊天页顶部返回/更多按钮外圈那块浅灰方形底，来自导航按钮条上的图层阴影、
+// 描边、方形底图与半透明底色；输入栏清理链路覆盖不到导航栏，这里单独补一段
+static void WCDClearNavBarChrome(UIView *view, NSUInteger depth) {
+    if (!view || depth == 0) return;
+    for (UIView *sub in view.subviews) {
+        if (sub.tag == WCDChatSheetGlassTag || sub.tag == WCDFauxGlassTag) continue;
+        if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        CALayer *navLayer = sub.layer;
+        if (navLayer.shadowOpacity > 0.0f || navLayer.shadowPath != NULL || navLayer.shadowRadius > 0.0f) {
+            navLayer.shadowOpacity = 0.0f;
+            navLayer.shadowRadius = 0.0f;
+            navLayer.shadowOffset = CGSizeZero;
+            navLayer.shadowPath = NULL;
+            navLayer.shadowColor = NULL;
+        }
+        if (navLayer.borderWidth > 0.0f) navLayer.borderWidth = 0.0f;
+
+        UIColor *navColor = sub.backgroundColor;
+        if ([navColor isKindOfClass:UIColor.class] &&
+            CGColorGetAlpha(navColor.CGColor) > 0.02 && CGColorGetAlpha(navColor.CGColor) < 0.95) {
+            sub.backgroundColor = UIColor.clearColor;
+            if (navLayer.backgroundColor) navLayer.backgroundColor = NULL;
+        }
+
+        if ([sub isKindOfClass:UIButton.class]) {
+            UIButton *navButton = (UIButton *)sub;
+            [navButton setBackgroundImage:nil forState:UIControlStateNormal];
+            [navButton setBackgroundImage:nil forState:UIControlStateHighlighted];
+            [navButton setBackgroundImage:nil forState:UIControlStateSelected];
+            [navButton setBackgroundImage:nil forState:UIControlStateDisabled];
+            // 残留底图仍以直角矩形铺在图标下，圆角裁切把方块边彻底收掉
+            CGFloat buttonSide = MIN(sub.bounds.size.width, sub.bounds.size.height);
+            if (buttonSide > 8.0 && navButton.imageView.image == nil) {
+                navLayer.cornerRadius = buttonSide * 0.5;
+                sub.clipsToBounds = YES;
+            }
+        } else if (WCDIsInsideNavigationButtonBar(sub)) {
+            CGFloat itemSide = MIN(sub.bounds.size.width, sub.bounds.size.height);
+            if (itemSide > 8.0) {
+                navLayer.cornerRadius = itemSide * 0.5;
+                sub.clipsToBounds = YES;
+            }
+        }
+        WCDClearNavBarChrome(sub, depth - 1);
+    }
+}
+
 // 1.3.8：递归清掉输入栏内部的底色与背景图，玻璃才能真正透出来（Turrit 的输入栏是纯玻璃）
 static void WCDChatClearPlainBackgrounds(UIView *view, CGSize barSize, NSUInteger depth) {
     if (!view || depth == 0) return;
@@ -1581,6 +1644,9 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
         if (barSuper && barSuper != root && ![barSuper isKindOfClass:UIScrollView.class]) {
             WCDChatClearPlainBackgrounds(barSuper, barRect.size, 2);
         }
+        // 1.3.11：顶部导航栏的返回/更多按钮同样会露出方块底，这里同步扁平化
+        UINavigationBar *chatNavBar = WCDNavigationBar(controller);
+        if (chatNavBar) WCDClearNavBarChrome(chatNavBar, 6);
         if (inputBar.clipsToBounds) inputBar.clipsToBounds = NO;
 
         // 2. 列表延伸到输入栏下方，并保证滚动到底时最后一条完整可见
