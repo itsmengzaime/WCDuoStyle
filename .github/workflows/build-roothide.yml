@@ -1,0 +1,39 @@
+name: build-roothide
+
+on:
+  workflow_dispatch:
+
+jobs:
+  roothide:
+    name: roothide
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RootHide Theos
+        run: |
+          set -euo pipefail
+          brew install ldid ldid-procursus xz || true
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos-roothide"
+          if [ -z "$(ls -A "$HOME/theos-roothide/sdks" 2>/dev/null)" ]; then
+            rm -rf "$HOME/theos-roothide/sdks"
+            git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
+          fi
+          ls "$HOME/theos-roothide" | head -n 20
+
+      - name: Build roothide
+        env:
+          WCD_OBFUSCATE: "0"
+        run: |
+          set -euo pipefail
+          export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
+          chmod +x scripts/build-local.sh
+          ./scripts/build-local.sh roothide
+          find dist -name '*.deb'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-roothide-deb
+          path: dist/**/*.deb
+          if-no-files-found: error
