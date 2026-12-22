@@ -63,6 +63,14 @@ jobs:
           export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
           export SDKROOT="$(ls -d "$HOME"/theos-roothide/sdks/iPhoneOS*.sdk | head -n 1)"
           export TARGET_CC="$HOME/theos-roothide/toolchain/linux/iphone/bin/clang"
+          mkdir -p "$HOME/bin"
+          cp "$GITHUB_WORKSPACE/scripts/clangwrap.sh" "$HOME/bin/clang"
+          cp "$GITHUB_WORKSPACE/scripts/clangwrap.sh" "$HOME/bin/clang++"
+          chmod +x "$HOME/bin/clang" "$HOME/bin/clang++"
+          export REAL_CLANG=/usr/bin/clang
+          export LD64=/usr/bin/ld64.lld
+          export PATH="$HOME/bin:$PATH"
+          echo "clang -> $(command -v clang)"
           echo "SDKROOT=$SDKROOT"
           chmod +x scripts/build-local.sh
           set +e
