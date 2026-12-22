@@ -34,22 +34,21 @@ jobs:
           set -euxo pipefail
           SDK="$(ls -d "$HOME"/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)"
           echo "SDK=$SDK"
-          for arch in arm64 arm64e; do
-            clang -target "$arch-apple-ios15.0" -isysroot "$SDK" \
-              -fobjc-arc -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations \
-              -c Tweak.m -o "Tweak.$arch.o"
-            ld64.lld -arch "$arch" -platform_version ios 15.0.0 15.0.0 -dylib \
-              -syslibroot "$SDK" -L"$SDK/usr/lib" -F"$SDK/System/Library/Frameworks" \
-              -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
-              -rpath @loader_path/.jbroot/Library/Frameworks \
-              -rpath @loader_path/.jbroot/usr/lib \
-              -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
-              -framework CoreFoundation -framework CoreGraphics \
-              -lSystem -lobjc -o "WCDuoStyle.$arch.dylib" "Tweak.$arch.o"
-          done
-          llvm-lipo -create "WCDuoStyle.arm64.dylib" "WCDuoStyle.arm64e.dylib" -output WCDuoStyle.dylib
+          clang -target arm64-apple-ios15.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall -Wno-unused-parameter -Wno-deprecated-declarations \
+            -c Tweak.m -o Tweak.arm64.o
+          ld64.lld -arch arm64 -platform_version ios 15.0.0 15.0.0 -dylib \
+            -syslibroot "$SDK" -L"$SDK/usr/lib" -F"$SDK/System/Library/Frameworks" \
+            -install_name /Library/MobileSubstrate/DynamicLibraries/WCDuoStyle.dylib \
+            -rpath @loader_path/.jbroot/Library/Frameworks \
+            -rpath @loader_path/.jbroot/usr/lib \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreMotion \
+            -framework CoreFoundation -framework CoreGraphics \
+            -lSystem -lobjc -o WCDuoStyle.dylib Tweak.arm64.o
           ldid -S WCDuoStyle.dylib
           ls -l WCDuoStyle.dylib
+          echo "=== linkmap sanity ==="
+          strings WCDuoStyle.dylib | grep -c WCDChat || true
 
       - name: Package deb
         run: |
