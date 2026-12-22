@@ -488,6 +488,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 @property (nonatomic, assign) BOOL glassSquareCorners;
 @property (nonatomic, assign) CGFloat glassTintScale;
 @property (nonatomic, assign) BOOL glassFullBlur;
+// 1.3.13：导航按钮等小控件上的玻璃不投阴影，避免看起来像一块灰色底板
+@property (nonatomic, assign) BOOL glassSuppressesShadow;
 // 1.3.7 采样玻璃
 @property (nonatomic, strong) UIImageView *sampleView;
 @property (nonatomic, strong) UIView *sampleTintView;
@@ -740,9 +742,10 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     [CATransaction commit];
     self.layer.shadowColor = UIColor.blackColor.CGColor;
     // 1.3.10：阴影过重会在玻璃下沿压出方形硬边，改为柔和贴地投影
-    self.layer.shadowOpacity = _glassSquareCorners ? 0.0f : (isDark ? 0.20f : 0.09f);
-    self.layer.shadowRadius = 9.0;
-    self.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+    // 1.3.13：导航按钮玻璃一律不投阴影，只保留玻璃本体
+    self.layer.shadowOpacity = (_glassSquareCorners || _glassSuppressesShadow) ? 0.0f : (isDark ? 0.20f : 0.09f);
+    self.layer.shadowRadius = _glassSuppressesShadow ? 0.0 : 9.0;
+    self.layer.shadowOffset = _glassSuppressesShadow ? CGSizeZero : CGSizeMake(0.0, 3.0);
 }
 
 // 高光随设备倾斜移动：重力分量 (-1...1) 映射到渐变方向
@@ -1177,10 +1180,13 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
 
     barItem.clipsToBounds = NO;
 
-    // 1.3.12：导航按钮上那层仿玻璃圆底板（外加系统投影）就是残留的"方块/阴影"，
-    // 这里不再给导航按钮挂玻璃，并把旧版本已经挂上的那层撤掉
+    // 1.3.13：1.3.12 直接撤掉导航按钮玻璃，导致整页玻璃感消失（只剩透明）。
+    // 现在把玻璃装回来，但（a）不投阴影、（b）降低染色，让它像玻璃而不是一块灰底板
     UIView *staleGlass = [barItem viewWithTag:WCDFauxGlassTag];
-    if ([staleGlass isKindOfClass:WCDFauxGlassView.class]) [staleGlass removeFromSuperview];
+    if ([staleGlass isKindOfClass:WCDFauxGlassView.class]) {
+        staleGlass.hidden = NO;
+        staleGlass.alpha = 1.0;
+    }
     barItem.layer.shadowOpacity = 0.0f;
     barItem.layer.shadowRadius = 0.0f;
     barItem.layer.shadowOffset = CGSizeZero;
@@ -1191,6 +1197,18 @@ static void WCDEnhanceBarItemView(UIView *barItem) {
     if ([barBgColor isKindOfClass:UIColor.class] && CGColorGetAlpha(barBgColor.CGColor) > 0.02) {
         barItem.backgroundColor = UIColor.clearColor;
         if (barItem.layer.backgroundColor) barItem.layer.backgroundColor = NULL;
+    }
+
+    CGFloat side = MIN(bounds.size.width, bounds.size.height);
+    CGFloat radius = side * 0.5;
+    WCDFauxGlassView *buttonGlass = WCDAttachFauxGlass(barItem, barItem.bounds, radius);
+    if (buttonGlass) {
+        buttonGlass.glassSuppressesShadow = YES;
+        buttonGlass.glassTintScale = 0.30;
+        buttonGlass.glassCornerRadius = radius;
+        buttonGlass.layer.shadowOpacity = 0.0f;
+        buttonGlass.layer.shadowRadius = 0.0;
+        buttonGlass.layer.shadowOffset = CGSizeZero;
     }
 }
 
@@ -1460,13 +1478,10 @@ static UINavigationBar *WCDNavigationBar(UIViewController *controller);
 static void WCDClearNavBarChrome(UIView *view, NSUInteger depth) {
     if (!view || depth == 0) return;
     for (UIView *sub in view.subviews) {
-        if (sub.tag == WCDChatSheetGlassTag) continue;
-        // 1.3.12：导航按钮上的仿玻璃圆底板自身带投影，就是那块"阴影"，直接熄掉
-        if ([sub isKindOfClass:WCDFauxGlassView.class] || sub.tag == WCDFauxGlassTag) {
-            sub.hidden = YES;
-            sub.alpha = 0.0;
-            continue;
-        }
+        if (sub.tag == WCDChatSheetGlassTag || sub.tag == WCDFauxGlassTag) continue;
+        // 1.3.13：导航按钮玻璃要留（1.3.12 隐藏它导致整页玻璃感消失），
+        // 只跳过玻璃本体，投影已在 WCDEnhanceBarItemView 里单独关掉
+        if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
         if (sub.hidden || sub.alpha < 0.01) continue;
         CALayer *navLayer = sub.layer;
         if (navLayer.shadowOpacity > 0.0f || navLayer.shadowPath != NULL || navLayer.shadowRadius > 0.0f) {

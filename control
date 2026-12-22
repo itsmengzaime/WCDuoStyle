@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.12
+Version: 1.3.13
 Architecture: iphoneos-arm64
-Description: 1.3.12 remove the leftover round translucent plaque and its drop shadow behind chat navigation bar back / more icons: navigation bar item views no longer get a faux glass backing layer, and any previously attached glass layer plus its layer shadow, border and translucent fill are stripped and hidden
+Description: 1.3.13 restore the faux glass on chat navigation bar back / more icons removed by 1.3.12 (which made the whole page look flat transparent), while keeping it shadow-free: button glass renders with reduced tint, zero layer shadow radius/offset, and navigation bar chrome cleanup no longer hides glass layers
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
