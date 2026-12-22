@@ -39,10 +39,11 @@ jobs:
           TC="$HOME/theos-roothide/toolchain/linux/iphone/bin"
           mkdir -p "$TC"
           cd "$TC"
-          ln -sf "$(command -v clang)" clang
-          ln -sf "$(command -v clang++)" clang++
-          cp "$GITHUB_WORKSPACE/scripts/ldwrap.sh" "$TC/ld"
-          chmod +x "$TC/ld"
+          cp "$GITHUB_WORKSPACE/scripts/clangwrap.sh" clang
+          cp "$GITHUB_WORKSPACE/scripts/clangwrap.sh" clang++
+          chmod +x clang clang++
+          cp "$GITHUB_WORKSPACE/scripts/ldwrap.sh" ld
+          chmod +x ld
           ln -sf ld ld64
           ln -sf ld ld64.lld
           ln -sf "$(command -v ldid)" ldid
@@ -64,9 +65,10 @@ jobs:
           ./scripts/build-local.sh roothide
           rc=$?
           echo "build exit: $rc"
-          if [ -f /tmp/ld.err ]; then echo "=== ld.log ==="; tail -n 60 /tmp/ld.err; fi
+          if [ -f /tmp/ld.err ]; then echo "=== ld.log ==="; tail -n 40 /tmp/ld.err; fi
+          if [ -f /tmp/clang.err ]; then echo "=== clang.log ==="; tail -n 60 /tmp/clang.err; fi
+          find dist -name '*.deb' -exec ls -l {} \; || true
           exit $rc
-          find dist -name '*.deb' -exec ls -l {} \;
 
       - uses: actions/upload-artifact@v4
         if: always()
