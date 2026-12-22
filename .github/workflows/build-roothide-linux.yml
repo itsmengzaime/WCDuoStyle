@@ -1,0 +1,48 @@
+name: build-roothide-linux
+
+on:
+  workflow_dispatch:
+
+jobs:
+  roothide:
+    name: roothide-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm make git rsync dpkg-dev fakeroot libssl-dev libxml2-dev libz-dev libplist-dev cmake pkg-config xz-utils curl wget zip
+          if ! command -v ldid >/dev/null 2>&1; then
+            sudo apt-get install -y ldid || true
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            git clone --depth 1 --recursive https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            sudo make -C /tmp/ldid install
+          fi
+          which ldid && ldid -v || true
+          clang --version | head -n 2
+      - name: Install RootHide Theos
+        run: |
+          set -euo pipefail
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos-roothide"
+          rm -rf "$HOME/theos-roothide/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos-roothide/sdks"
+          ls "$HOME/theos-roothide/sdks"
+      - name: Build roothide
+        env:
+          WCD_OBFUSCATE: "0"
+        run: |
+          set -euo pipefail
+          export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
+          chmod +x scripts/build-local.sh
+          ./scripts/build-local.sh roothide
+          find dist -name '*.deb' -exec ls -l {} \;
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WCDuoStyle-roothide-linux-deb
+          path: dist/**/*.deb
+          if-no-files-found: warn
