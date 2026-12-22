@@ -60,6 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           export WCD_THEOS_ROOTHIDE="$HOME/theos-roothide"
+          export SDKROOT="$(ls -d "$HOME"/theos-roothide/sdks/iPhoneOS*.sdk | head -n 1)"
+          echo "SDKROOT=$SDKROOT"
           chmod +x scripts/build-local.sh
           set +e
           ./scripts/build-local.sh roothide
