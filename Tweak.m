@@ -167,14 +167,23 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 
 
 // ===== 1.3.7 采样玻璃参数（对齐 Turrit 1.6.3 的 static-glass / LiquidGlass 视觉） =====
-static const CGFloat WCDSampleGlassBlurRadius = 17.0;      // 点单位高斯模糊半径
+static const CGFloat WCDSampleGlassBlurRadius = 13.0;      // 点单位高斯模糊半径
 static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
 static const CGFloat WCDSampleGlassTintAlphaLight = 0.34;
 static const CGFloat WCDSampleGlassTintAlphaDark = 0.26;
 static const CGFloat WCDSampleGlassRimTopAlpha = 0.62;
 static const CGFloat WCDSampleGlassRimBottomAlpha = 0.16;
 static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
-static const CFTimeInterval WCDSampleGlassScrollInterval = 0.11;
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.06;
+
+// ===== 1.3.8：Turrit 式位移折射 + 胶囊形态 =====
+static const CGFloat WCDGlassLensDisplacePt = 16.0;       // 边缘最大位移（pt）
+static const CGFloat WCDGlassLensChroma = 0.20;           // 色散强度
+static const CGFloat WCDGlassCapsuleSideInset = 6.0;      // 胶囊左右内缩
+static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
+static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
+static int WCDSampleGlassOkCount = 0;
+static int WCDSampleGlassFailCount = 0;
 
 static CIContext *WCDSampleGlassContext(void) {
     static CIContext *ctx = nil;
@@ -185,13 +194,168 @@ static CIContext *WCDSampleGlassContext(void) {
     return ctx;
 }
 
-// 从视图层级里把矩形区域抓成图，做高斯模糊后返回；hideView 抓图期间临时隐藏，避免自采样。
+static void WCDChatLog(NSString *line);
+
+// 1.3.8：判断抓图是否基本全透明（drawViewHierarchy 在合成层上常抓到空图）
+static BOOL WCDGlassImageLooksEmpty(UIImage *image) {
+    CGImageRef cg = image ? image.CGImage : NULL;
+    if (!cg) return YES;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w < 8 || h < 8) return YES;
+    unsigned char probe[8 * 8 * 4];
+    memset(probe, 0, sizeof(probe));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(probe, 8, 8, 8, 8 * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 8, 8), cg);
+    CGContextRelease(ctx);
+    int opaque = 0;
+    for (int i = 3; i < 8 * 8 * 4; i += 4) {
+        if (probe[i] > 12) opaque++;
+    }
+    return opaque < 8;
+}
+
+static inline void WCDGlassSampleBilinear(const unsigned char *buf, size_t w, size_t h, size_t rowBytes,
+                                          float fx, float fy, unsigned char *out) {
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    size_t x0 = (size_t)fx;
+    size_t y0 = (size_t)fy;
+    size_t x1 = (x0 + 1 < w) ? x0 + 1 : x0;
+    size_t y1 = (y0 + 1 < h) ? y0 + 1 : y0;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    const unsigned char *p00 = buf + y0 * rowBytes + x0 * 4;
+    const unsigned char *p10 = buf + y0 * rowBytes + x1 * 4;
+    const unsigned char *p01 = buf + y1 * rowBytes + x0 * 4;
+    const unsigned char *p11 = buf + y1 * rowBytes + x1 * 4;
+    for (int c = 0; c < 4; c++) {
+        float v0 = p00[c] + (p10[c] - p00[c]) * tx;
+        float v1 = p01[c] + (p11[c] - p01[c]) * tx;
+        float v = v0 + (v1 - v0) * ty;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 255.0f) v = 255.0f;
+        out[c] = (unsigned char)v;
+    }
+}
+
+// 1.3.8：胶囊距离场驱动的位移折射（对应 Turrit 的 displacementMap / liquidGlassRadialKernel）
+// 边缘位移最大、中心为 0；R/B 通道位移量不同以产生轻微色散
+static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGFloat strengthPt, CGFloat chroma) {
+    CGImageRef cg = src ? src.CGImage : NULL;
+    if (!cg) return src;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w < 24 || h < 12) return src;
+    CGFloat imgScale = src.scale > 0.0 ? src.scale : 2.0;
+    float strength = (float)(strengthPt * imgScale);
+    if (strength < 1.0f) return src;
+
+    size_t rowBytes = w * 4;
+    unsigned char *srcBuf = calloc(h, rowBytes);
+    unsigned char *dstBuf = calloc(h, rowBytes);
+    if (!srcBuf || !dstBuf) {
+        free(srcBuf);
+        free(dstBuf);
+        return src;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef srcCtx = CGBitmapContextCreate(srcBuf, w, h, 8, rowBytes, cs,
+                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!srcCtx) {
+        CGColorSpaceRelease(cs);
+        free(srcBuf);
+        free(dstBuf);
+        return src;
+    }
+    CGContextSetBlendMode(srcCtx, kCGBlendModeCopy);
+    CGContextDrawImage(srcCtx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+
+    float halfH = (float)h * 0.5f;
+    float radius = halfH;
+    float ax0 = radius;
+    float ax1 = (float)w - radius;
+    if (ax1 <= ax0) {
+        ax0 = ax1 = (float)w * 0.5f;
+    }
+    float edgeW = radius * 0.62f;
+    if (edgeW < 4.0f) edgeW = 4.0f;
+    float chromaF = (float)MAX(0.0, MIN(0.6, chroma));
+    unsigned char px[3][4];
+
+    for (size_t y = 0; y < h; y++) {
+        float py = (float)y + 0.5f;
+        float dyc = py - halfH;
+        unsigned char *row = dstBuf + y * rowBytes;
+        for (size_t x = 0; x < w; x++) {
+            float pxc = (float)x + 0.5f;
+            float qx = pxc;
+            if (qx < ax0) qx = ax0;
+            if (qx > ax1) qx = ax1;
+            float dxc = pxc - qx;
+            float dist = sqrtf(dxc * dxc + dyc * dyc);
+            float depth = radius - dist;
+            float t = 0.0f;
+            if (depth < edgeW) {
+                t = (edgeW - depth) / edgeW;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+            }
+            unsigned char *dst = row + x * 4;
+            if (t <= 0.0001f) {
+                memcpy(dst, srcBuf + y * rowBytes + x * 4, 4);
+                continue;
+            }
+            float amp = strength * powf(t, 1.6f);
+            float ux = 0.0f;
+            float uy = 0.0f;
+            if (dist > 0.001f) {
+                ux = dxc / dist;
+                uy = dyc / dist;
+            }
+            // 三通道分别向内取样，形成色散
+            float amps[3] = {amp * (1.0f + chromaF), amp, amp * (1.0f - chromaF)};
+            for (int c = 0; c < 3; c++) {
+                float a = amps[c];
+                float sx = pxc - ux * a - 0.5f;
+                float sy = py - uy * a - 0.5f;
+                WCDGlassSampleBilinear(srcBuf, w, h, rowBytes, sx, sy, px[c]);
+            }
+            dst[0] = px[0][0];
+            dst[1] = px[1][1];
+            dst[2] = px[2][2];
+            dst[3] = srcBuf[y * rowBytes + x * 4 + 3];
+        }
+    }
+
+    CGContextRef dstCtx = CGBitmapContextCreate(dstBuf, w, h, 8, rowBytes, cs,
+                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    CGImageRef outRef = dstCtx ? CGBitmapContextCreateImage(dstCtx) : NULL;
+    if (dstCtx) CGContextRelease(dstCtx);
+    CGContextRelease(srcCtx);
+    free(srcBuf);
+    free(dstBuf);
+    if (!outRef) return src;
+    UIImage *out = [UIImage imageWithCGImage:outRef scale:imgScale orientation:UIImageOrientationUp];
+    CGImageRelease(outRef);
+    return out ?: src;
+}
+
+// 从视图层级里把矩形区域抓成图，做高斯模糊 + 位移折射后返回；hideView 抓图期间临时隐藏，避免自采样。
 static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource) {
     if (!source || CGRectIsEmpty(rectInSource)) return nil;
     CGRect bounds = source.bounds;
     if (CGRectIsEmpty(bounds)) return nil;
     CGRect crop = CGRectIntersection(rectInSource, bounds);
-    if (CGRectIsNull(crop) || crop.size.width < 1.0 || crop.size.height < 1.0) return nil;
+    if (CGRectIsNull(crop) || crop.size.width < 4.0 || crop.size.height < 4.0) return nil;
 
     CGFloat scale = MIN(UIScreen.mainScreen.scale, 2.0);
     BOOL oldHidden = hideView ? hideView.hidden : NO;
@@ -205,12 +369,26 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
             [source drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
         }];
+        if (WCDGlassImageLooksEmpty(full)) full = nil;
+        if (!full) {
+            // drawViewHierarchy 在合成层上可能返回空图，退回 layer 直接渲染
+            full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                [source.layer renderInContext:context.CGContext];
+            }];
+            if (WCDGlassImageLooksEmpty(full)) full = nil;
+        }
     } @catch (NSException *exception) {
         full = nil;
     } @finally {
         if (hideView) hideView.hidden = oldHidden;
     }
-    if (!full || !full.CGImage) return nil;
+    if (!full || !full.CGImage) {
+        WCDSampleGlassFailCount++;
+        WCDChatLog([NSString stringWithFormat:@"sample fail count=%d cls=%@ bounds=%.0fx%.0f",
+                    WCDSampleGlassFailCount, NSStringFromClass(source.class),
+                    bounds.size.width, bounds.size.height]);
+        return nil;
+    }
 
     CGRect pxRect = CGRectMake(crop.origin.x * scale, crop.origin.y * scale,
                                crop.size.width * scale, crop.size.height * scale);
@@ -233,7 +411,15 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (!outRef) return full;
     UIImage *image = [UIImage imageWithCGImage:outRef scale:scale orientation:UIImageOrientationUp];
     CGImageRelease(outRef);
-    return image ?: full;
+    if (!image) return full;
+
+    UIImage *lens = WCDGlassLensDisplaceImage(image, WCDGlassLensDisplacePt, WCDGlassLensChroma);
+    WCDSampleGlassOkCount++;
+    if (WCDSampleGlassOkCount <= 3 || WCDSampleGlassOkCount % 60 == 0) {
+        WCDChatLog([NSString stringWithFormat:@"sample ok count=%d crop=%.0fx%.0f scale=%.1f",
+                    WCDSampleGlassOkCount, crop.size.width, crop.size.height, scale]);
+    }
+    return lens ?: image;
 }
 
 #pragma mark - Glass Surface
@@ -262,6 +448,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 @property (nonatomic, assign) CGRect backdropRectInRoot;
 @property (nonatomic, assign) CFTimeInterval lastSampleTime;
 @property (nonatomic, assign) BOOL samplingBackdrop;
+@property (nonatomic, assign) CGRect sampleFrameInGlass;
 - (void)updateGlassAppearance;
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
 - (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect;
@@ -314,7 +501,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         // 1.3.7：采样玻璃层（真实抓取下层内容 + 高斯模糊），替代系统 UIVisualEffectView 的失效模糊
         _sampleView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _sampleView.userInteractionEnabled = NO;
-        _sampleView.contentMode = UIViewContentModeScaleAspectFill;
+        _sampleView.contentMode = UIViewContentModeScaleToFill;
         _sampleView.clipsToBounds = YES;
         _sampleView.hidden = YES;
         _sampleView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -413,14 +600,15 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 
     _clipView.frame = bounds;
     if (_sampleView) {
-        _sampleView.frame = bounds;
+        // 1.3.8：采样图按实际可采区域贴合，避免越界裁剪后被拉伸失真
+        CGRect sampleFrame = self.sampleFrameInGlass;
+        if (sampleFrame.size.width < 2.0 || sampleFrame.size.height < 2.0) sampleFrame = bounds;
+        _sampleView.transform = CGAffineTransformIdentity;
+        _sampleView.frame = sampleFrame;
         _sampleView.layer.cornerRadius = radius;
         _sampleTintView.frame = bounds;
         _sampleTintView.layer.cornerRadius = radius;
         BOOL sampled = self.usesSampledBackdrop && _sampleView.image != nil;
-        _sampleView.transform = sampled ? CGAffineTransformMakeScale(WCDSampleGlassRefractionScale,
-                                                                     WCDSampleGlassRefractionScale)
-                                        : CGAffineTransformIdentity;
         _sampleView.hidden = !sampled;
         _sampleTintView.hidden = !sampled;
     }
@@ -538,6 +726,13 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     }
     _backdropRoot = root;
     _backdropRectInRoot = rect;
+    // 1.3.8：记录实际可采区域在玻璃内的位置，避免列表未铺满时图像被拉伸
+    CGRect clamped = CGRectIntersection(rect, root.bounds);
+    if (!CGRectIsNull(clamped) && clamped.size.width >= 2.0 && clamped.size.height >= 2.0) {
+        self.sampleFrameInGlass = CGRectOffset(clamped, -rect.origin.x, -rect.origin.y);
+    } else {
+        self.sampleFrameInGlass = CGRectZero;
+    }
     if (_backdropScroll != scroll) {
         _backdropScroll = scroll;
         if (scroll) {
@@ -1169,18 +1364,49 @@ static void WCDChatClearBackgroundsUp(UIView *view, UIView *root) {
     }
 }
 
-// 递归清掉输入栏内部只作底色的视图（保留有内容的容器）
-static void WCDChatClearPlainBackgrounds(UIView *view, NSUInteger depth) {
+// 1.3.8：判断某视图是否承载实际内容（文字/图标），承载内容的不动
+static BOOL WCDChatHoldsContent(UIView *view) {
+    if (!view) return YES;
+    if ([view isKindOfClass:UILabel.class] || [view isKindOfClass:UITextView.class] ||
+        [view isKindOfClass:UITextField.class] || [view isKindOfClass:UIButton.class] ||
+        [view isKindOfClass:UIControl.class]) return YES;
+    NSString *cls = NSStringFromClass(view.class);
+    NSArray<NSString *> *keys = @[@"Text", @"Label", @"Icon", @"Button", @"Cursor",
+                                  @"Placeholder", @"Badge", @"Avatar", @"Emoticon"];
+    for (NSString *key in keys) {
+        if ([cls rangeOfString:key].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+// 1.3.8：递归清掉输入栏内部的底色与背景图，玻璃才能真正透出来（Turrit 的输入栏是纯玻璃）
+static void WCDChatClearPlainBackgrounds(UIView *view, CGSize barSize, NSUInteger depth) {
     if (!view || depth == 0) return;
     for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:WCDFauxGlassView.class] || [sub isKindOfClass:UIVisualEffectView.class]) continue;
         if (sub.tag == WCDChatSheetGlassTag || sub.tag == WCDFauxGlassTag) continue;
-        UIColor *color = sub.backgroundColor;
-        if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02 &&
-            sub.subviews.count <= 1) {
-            sub.backgroundColor = UIColor.clearColor;
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        if ([sub isKindOfClass:UIVisualEffectView.class]) {
+            // 越狱环境下系统模糊本身不生效，留着只会糊住玻璃
+            sub.alpha = 0.0;
+            continue;
         }
-        WCDChatClearPlainBackgrounds(sub, depth - 1);
+        if ([sub isKindOfClass:WCDFauxGlassView.class]) continue;
+        BOOL holdsContent = WCDChatHoldsContent(sub);
+        if (!holdsContent) {
+            UIColor *color = sub.backgroundColor;
+            if ([color isKindOfClass:UIColor.class] && CGColorGetAlpha(color.CGColor) > 0.02) {
+                sub.backgroundColor = UIColor.clearColor;
+            }
+            if (sub.layer.backgroundColor) sub.layer.backgroundColor = NULL;
+        }
+        // 输入栏的通栏背景图（常见于 MMInputToolView 的 backgroundView）
+        if ([sub isKindOfClass:UIImageView.class] && barSize.width > 1.0) {
+            CGRect rect = [sub convertRect:sub.bounds toView:view];
+            if (rect.size.width >= barSize.width * 0.5 && rect.size.height >= 20.0) {
+                ((UIImageView *)sub).image = nil;
+            }
+        }
+        WCDChatClearPlainBackgrounds(sub, barSize, depth - 1);
     }
 }
 
@@ -1237,7 +1463,7 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
     @try {
         // 1. 输入栏及上级容器透明，玻璃才有内容可采
         WCDChatClearBackgroundsUp(inputBar, root);
-        WCDChatClearPlainBackgrounds(inputBar, 6);
+        WCDChatClearPlainBackgrounds(inputBar, barRect.size, 8);
         if (inputBar.clipsToBounds) inputBar.clipsToBounds = NO;
 
         // 2. 列表延伸到输入栏下方，并保证滚动到底时最后一条完整可见
@@ -1257,16 +1483,21 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
             }
         }
 
-        // 3. 通栏真模糊玻璃：覆盖输入栏区域到屏幕底部
-        CGFloat topY = CGRectGetMinY(barRect) - WCDChatGlassTopOverhang;
-        CGRect frameInRoot = CGRectMake(0.0, topY, CGRectGetWidth(root.bounds), rootH - topY);
+        // 3. 1.3.8：玻璃跟随输入栏做悬浮胶囊（Turrit/iOS26 形态），不再通栏覆盖整屏
+        CGFloat sideInset = WCDGlassCapsuleSideInset;
+        CGFloat topY = CGRectGetMinY(barRect) - WCDGlassCapsuleTopOverhang;
+        CGFloat bottomY = MIN(rootH, CGRectGetMaxY(barRect) + WCDGlassCapsuleBottomOverhang);
+        CGFloat glassW = MAX(80.0, CGRectGetWidth(root.bounds) - sideInset * 2.0);
+        CGFloat glassH = MAX(28.0, bottomY - topY);
+        CGRect frameInRoot = CGRectMake(sideInset, topY, glassW, glassH);
         if (frameInRoot.size.height < 1.0) return;
 
         WCDFauxGlassView *sheet = WCDChatFindSheet(glassSuper);
         if (!sheet) {
             sheet = [[WCDFauxGlassView alloc] initWithFrame:CGRectZero];
             sheet.tag = WCDChatSheetGlassTag;
-            sheet.glassSquareCorners = YES;
+            sheet.glassSquareCorners = NO;
+            sheet.glassCornerRadius = 0.0;
             [glassSuper insertSubview:sheet atIndex:0];
         }
         sheet.glassFullBlur = YES;

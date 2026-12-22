@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.7
+Version: 1.3.8
 Architecture: iphoneos-arm64
-Description: 1.3.7 聊天输入栏采样玻璃（快照+高斯模糊+折射放大+边缘高光），修复 1.3.6 系统模糊失效
+Description: 1.3.8 聊天输入栏改为悬浮胶囊玻璃：胶囊距离场位移折射 + 通道色散 + 高斯模糊 + 胶囊边光，输入栏内部底色与背景图深度清理，玻璃下消息文字可真实透出
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
