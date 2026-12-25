@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.16
+Version: 1.3.17
 Architecture: iphoneos-arm64
-Description: 1.3.16 tab bar scroll fix + long-press menu frost: the sampled backdrop no longer throttles itself during scrolling (1.3.15 stretched the refresh interval up to 160ms whenever a sample cost more than 6ms, so a fast swipe left the lens band showing one frozen old frame - the tab bar looked stuck and its edge looked like something nailed in place); scrolling now samples at a fixed 45ms with a 300px resolution cap and refraction switched off, then a settle pass re-samples a full-quality lens image once the finger stops; the lens band is also capped at 34 percent of the glass short side instead of 60 percent so the middle keeps a clear window, and the tab bar backdrop inset is trimmed from 0.85 to 0.72; the long-press menu glass is now a real thick frosted panel (blur radius tripled plus a translucent frost layer) so it no longer shows the chat content behind it after the native menu background is cleared
+Description: 1.3.17 long-press menu true transparent glass: the menu was still showing a flat gray panel because the first-frame backdrop sample usually came back empty (the chat list is not on screen yet when the menu is added), and an empty sample made the tweak keep the native opaque menu background; empty samples are now retried at 0.05s, 0.16s and 0.34s and the chrome is cleared as soon as one lands, the menu frost drops from 46 percent to 12 percent and the blur boost from 3.0 to 1.5 so the chat behind really shows through instead of being smeared into solid gray, the menu white film is scaled to 0.45 and the tint from 0.72 to 0.34, and clearing now walks nested containers and visual effect views instead of only the direct subviews so no opaque shell is left behind the glass
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
