@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.19
+Version: 1.3.20
 Architecture: iphoneos-arm64
-Description: 1.3.19 fixes the long-press message menu: the labels flashed once and then became unreadable, and the menu still kept its own grey backing. The grey came from the menu's own colours being kept at 55 percent alpha; the wipe also multiplied that alpha again on every one of the 0.05/0.16/0.34s retries, so the backing collapsed to almost nothing and the labels vanished with it. The backing is now cleared to fully transparent exactly once per popup, system visual effect materials are removed with effect=nil (which keeps the labels and icons their views still draw), image contents are never touched, and the previous alpha multiply plus the 0.45 alpha on visual effect views are gone. With the grey backing gone the contrast for the white labels is carried by the frost layer instead: 26 percent black in dark mode and 34 percent white in light mode, so the chat behind the menu still shows through as frosted glass while the labels stay readable
+Description: 1.3.20 removes the grey panel behind the long-press message menu instead of merely fading it. 1.3.19 already cleared view backgroundColor and set the visual effect effect to nil, but WeChat's grey backing is still painted two more ways: on layer.backgroundColor and by the backdrop view inside the system material. The wipe now also clears layer.backgroundColor, hides the private backdrop/material subviews (they carry no text), walks two levels deeper and runs unconditionally - it no longer waits for a successful backdrop sample, because the grey panel is there whether sampling works or not. Labels and icons are untouched. The glass layer is now sized to the menu's real panel rect instead of the whole menu container bounds, so it no longer sticks out below the panel
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks

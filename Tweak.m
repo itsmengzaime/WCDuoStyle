@@ -1974,18 +1974,26 @@ static BOOL WCDLooksLikeFloatingMenu(UIView *view) {
 // 只清底色不动图标文字，玻璃才能真透出后面聊天内容。
 // 1.3.18：不再把菜单外壳整块清成透明 —— 微信菜单是白字/白图标，底色一清空就压在亮色聊天内容上，
 // 字直接糊掉看不清。改成「保留原色、把透明度压到 55%」，背后内容透出来，文字对比度也还在。
-// 1.3.19：菜单外壳彻底清成透明（老板要求露出最下方的聊天对话），但仍然只碰「底色」，
-// 绝不碰内容层 —— 1.3.18 在这里把 layer.contents 清空、把材质视图 alpha 打到 0.45，
-// 正是「文字刚开始闪一下也看不清，然后就没有了」的直接原因。
+// 1.3.20：菜单外壳彻底清底 + 拆除系统材质本体。
+// 1.3.19 只清了 view.backgroundColor、并把 UIVisualEffectView 的 effect 置 nil，实测微信那块灰底还在：
+// 它一部分画在 layer.backgroundColor 上，另一部分来自材质视图内部的 _UIVisualEffectBackdropView。
+// 视图自带的字/图标都不在这两类层里，所以这次可以把它们（连底色一起）直接摘掉，只留文字。
 static char WCDMenuChromeStampKey;
 
 static void WCDClearMenuChromeDepth(UIView *view, UIView *glass, NSInteger depth) {
-    if (!view || depth > 3 || view == glass) return;
+    if (!view || depth > 5 || view == glass) return;
+    NSString *cls = NSStringFromClass(view.class);
     UIColor *bg = view.backgroundColor;
     if (bg && CGColorGetAlpha(bg.CGColor) > 0.02) view.backgroundColor = UIColor.clearColor;
+    CGColorRef layerBG = view.layer.backgroundColor;
+    if (layerBG && CGColorGetAlpha(layerBG) > 0.02) view.layer.backgroundColor = UIColor.clearColor.CGColor;
     if ([view isKindOfClass:UIVisualEffectView.class]) {
-        // 那块原生灰底就是这条系统材质；effect 置 nil 只摘掉材质，材质视图内部的文字/图标照常显示
         ((UIVisualEffectView *)view).effect = nil;
+    }
+    // 系统的模糊/材质本体，纯背景层，不含文字
+    if ([cls containsString:@"Backdrop"] || [cls containsString:@"MaterialView"] || [cls containsString:@"VisualEffectBackdrop"]) {
+        view.hidden = YES;
+        return;
     }
     if ([view isKindOfClass:UIImageView.class]) return;  // 图标本体，不再往下钻
     for (UIView *sub in view.subviews) {
@@ -2005,6 +2013,35 @@ static void WCDClearMenuChrome(UIView *menu, UIView *glass) {
     menu.clipsToBounds = NO;
 }
 
+// 1.3.20：找菜单里真正的「可见面板」矩形（原来那块灰框），玻璃只贴它，不再用整个容器 bounds。
+// 1.3.19 用 menu.bounds 铺玻璃，灰框其实是容器里的一个内嵌视图，于是玻璃比灰框大、下面多出一截。
+static BOOL WCDMenuSurfaceCandidate(UIView *view) {
+    if ([view isKindOfClass:UIVisualEffectView.class]) return YES;
+    UIColor *bg = view.backgroundColor;
+    if (bg && CGColorGetAlpha(bg.CGColor) > 0.05) return YES;
+    CGColorRef layerBG = view.layer.backgroundColor;
+    if (layerBG && CGColorGetAlpha(layerBG) > 0.05) return YES;
+    NSString *cls = NSStringFromClass(view.class);
+    if ([cls containsString:@"Panel"] || [cls containsString:@"Container"] || [cls containsString:@"Background"]) return YES;
+    return NO;
+}
+
+static void WCDMenuSurfaceCollect(UIView *view, UIView *glass, CGRect menuBounds, NSInteger depth, CGRect *acc) {
+    if (!view || depth > 4 || view == glass) return;
+    if (WCDMenuSurfaceCandidate(view)) {
+        CGRect r = [view convertRect:view.bounds toView:glass.superview];
+        // 只认基本覆盖整个菜单的候选，跳过图标底下那种小色块
+        if (CGRectGetWidth(r) >= CGRectGetWidth(menuBounds) * 0.6 &&
+            CGRectGetHeight(r) >= CGRectGetHeight(menuBounds) * 0.6) {
+            *acc = CGRectIsEmpty(*acc) ? r : CGRectUnion(*acc, r);
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (sub == glass) continue;
+        WCDMenuSurfaceCollect(sub, glass, menuBounds, depth + 1, acc);
+    }
+}
+
 static void WCDApplyMenuGlass(UIView *menu) {
     if (!WCDLooksLikeFloatingMenu(menu)) return;
     CGRect bounds = menu.bounds;
@@ -2022,7 +2059,16 @@ static void WCDApplyMenuGlass(UIView *menu) {
         glass.tag = WCDFauxGlassTag;
         [menu insertSubview:glass atIndex:0];
     }
-    glass.frame = bounds;
+    // 1.3.20：玻璃尺寸改成贴合菜单里真正的面板（原来那块灰框），不再铺满整个容器，
+    // 否则玻璃底下会多出一截没有内容的透明／磨砂区域
+    CGRect surface = CGRectZero;
+    // 从子视图开始找，菜单容器自身不算候选（它就是那个「比灰框大」的外壳）
+    for (UIView *sub in menu.subviews) {
+        if (sub == glass) continue;
+        WCDMenuSurfaceCollect(sub, glass, bounds, 0, &surface);
+    }
+    CGRect glassFrame = CGRectIsEmpty(surface) ? bounds : surface;
+    glass.frame = glassFrame;
     glass.glassSquareCorners = NO;
     glass.glassCornerRadius = WCDMenuGlassCornerRadius;
     glass.glassTintScale = 0.62;   // 菜单要比输入栏更实一点，文字压在上面才清楚
@@ -2040,7 +2086,7 @@ static void WCDApplyMenuGlass(UIView *menu) {
     UIScrollView *source = WCDContentScrollViewForMenu(menu);
     if (source) {
         CGFloat pad = WCDGlassSamplePad * 0.55;
-        CGRect padInSource = [source convertRect:CGRectInset(bounds, -pad, -pad) fromView:menu];
+        CGRect padInSource = [source convertRect:CGRectInset(glassFrame, -pad, -pad) fromView:menu];
         if (CGRectGetWidth(padInSource) > 12.0 && CGRectGetHeight(padInSource) > 12.0) {
             glass.usesSampledBackdrop = YES;
             // 菜单是静态的，不挂 contentOffset 观察，避免背后列表滚动时反复重采样
@@ -2048,11 +2094,10 @@ static void WCDApplyMenuGlass(UIView *menu) {
             sampled = [glass glassHasSampledImage];
         }
     }
-    // 1.3.17：菜单刚弹出时列表还没上屏，首帧采样经常抓空；抓空就直接放弃会留下一块系统灰板，
-    // 正是截图里那块「原本的灰色」。改为保留采样标记并按 0.05/0.16/0.34s 补采，抓到再清底色。
-    if (sampled) {
-        WCDClearMenuChrome(menu, glass);
-    } else {
+    // 1.3.20：不再等采样成功才清灰底 —— 那块灰底就是老板要删的原框本体，与采样成败无关。
+    // 先无条件摘掉，采样只负责给玻璃提供背后的画面；补采在后台补，不影响这层清理。
+    WCDClearMenuChrome(menu, glass);
+    if (!sampled) {
         __weak UIView *weakMenu = menu;
         __weak WCDFauxGlassView *weakGlass = glass;
         for (NSNumber *delay in @[@0.05, @0.16, @0.34]) {
@@ -2065,7 +2110,7 @@ static void WCDApplyMenuGlass(UIView *menu) {
                     UIScrollView *src = WCDContentScrollViewForMenu(m);
                     if (!src) return;
                     CGFloat pd = WCDGlassSamplePad * 0.55;
-                    CGRect r = [src convertRect:CGRectInset(m.bounds, -pd, -pd) fromView:m];
+                    CGRect r = [src convertRect:CGRectInset(g.frame, -pd, -pd) fromView:m];
                     if (CGRectGetWidth(r) < 12.0 || CGRectGetHeight(r) < 12.0) return;
                     g.usesSampledBackdrop = YES;
                     [g attachBackdropRoot:src scroll:nil rectInRoot:r inset:pd];
@@ -2074,7 +2119,6 @@ static void WCDApplyMenuGlass(UIView *menu) {
                 }
                 [g setNeedsLayout];
                 BOOL ok = [g glassHasSampledImage];
-                if (ok) WCDClearMenuChrome(m, g);
                 WCDChatLog([NSString stringWithFormat:@"menu resample %.2f ok=%@", delay.doubleValue, ok ? @"Y" : @"N"]);
             });
         }
