@@ -171,8 +171,13 @@ static const CGFloat WCDSampleGlassBlurRadius = 2.4;       // 1.3.9：玻璃主�
 static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
 static const CGFloat WCDSampleGlassTintAlphaLight = 0.16;  // 1.3.9：拉低白膜，避免糊成一片
 static const CGFloat WCDSampleGlassTintAlphaDark = 0.12;
-static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
-static const CFTimeInterval WCDSampleGlassScrollInterval = 0.028; // 1.3.9：滚动近实时
+static const CFTimeInterval WCDSampleGlassForceInterval = 0.06;
+// 1.3.15：滚动刷新从 28ms 放宽到 65ms。玻璃本身是重模糊 + 位移，35fps 重采样除了吃掉主线程没有视觉收益
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.065;
+// 1.3.15：单张采样图最长边像素上限（位移是纯 CPU 逐像素，像素量直接等于耗时）
+static const CGFloat WCDGlassMaxSamplePixels = 640.0;
+// 1.3.15：位移场缓存上限，超出则不缓存、放弃本帧折射，避免大图吃内存
+static const size_t WCDGlassMaxFieldTexels = 200 * 1024;
 
 // ===== 1.3.9：把玻璃「外部」背景折入 + 内侧压缩折射带 =====
 static const CGFloat WCDGlassLensDisplacePt = 22.0;       // 边缘最大位移（pt）
@@ -183,8 +188,8 @@ static const CGFloat WCDGlassEdgeBrighten = 12.0;         // 折射带边缘提�
 static double WCDGlassSampleCost = 0.0;                   // 采样耗时移动平均，用于自适应降频
 static const CGFloat WCDGlassCapsuleSideInset = 6.0;      // 胶囊左右内缩
 // 1.3.14：采样玻璃效果权重（1.0 为 1.3.9 基准，越大模糊/位移/折射带越重）
-static const CGFloat WCDChatGlassEffectWeight = 1.38;   // 聊天输入栏玻璃，滑到边缘时压缩感更明显
-static const CGFloat WCDTabGlassEffectWeight = 1.30;    // 底部 TabBar 胶囊
+static const CGFloat WCDChatGlassEffectWeight = 1.30;   // 聊天输入栏玻璃，滑到边缘时压缩感更明显
+static const CGFloat WCDTabGlassEffectWeight = 1.18;    // 底部 TabBar 胶囊
 static const CGFloat WCDMenuGlassEffectWeight = 1.22;   // 长按对话记录弹出菜单
 static const CGFloat WCDMenuGlassCornerRadius = 13.0;
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
@@ -253,6 +258,138 @@ static inline void WCDGlassSampleBilinear(const unsigned char *buf, size_t w, si
     }
 }
 
+// ===== 1.3.15：折射位移场缓存（多槽） =====
+// 位移场只与「图像尺寸 + 玻璃矩形 + 位移强度/带宽」有关，和像素内容无关。
+// 旧实现每帧都在主线程逐像素算 sqrtf/powf，是滑动掉帧的主因；
+// 这里把 (ux, uy, amp, room, lift) 只算一次，几何不变就直接复用，每帧只剩 3 次双线性取样。
+// 用多槽是因为聊天输入栏和底栏会同时滚动采样，单槽会互相顶掉、退化成每帧重建。
+typedef struct { float ux, uy, amp, room, lift; } WCDLensTexel;
+
+#define WCDLensFieldSlots 3
+
+typedef struct {
+    WCDLensTexel *texels;
+    size_t count;
+    size_t w, h;
+    float gx, gy, gw, gh;
+    float strength, edgeW, bright;
+    BOOL valid;
+} WCDLensFieldSlot;
+
+static WCDLensFieldSlot WCDLensSlots[WCDLensFieldSlots];
+static WCDLensTexel *WCDLensFieldActive = NULL;
+static uint64_t WCDLensTick = 0;
+
+static BOOL WCDLensFieldMatches(WCDLensFieldSlot *slot, size_t w, size_t h, float gx, float gy,
+                               float gw, float gh, float strength, float edgeW, float bright) {
+    return slot->valid && slot->texels && slot->w == w && slot->h == h &&
+           slot->gx == gx && slot->gy == gy && slot->gw == gw && slot->gh == gh &&
+           slot->strength == strength && slot->edgeW == edgeW && slot->bright == bright;
+}
+
+// 返回可用的位移场；几何不变时 0 成本复用
+static WCDLensTexel *WCDLensFieldFor(size_t w, size_t h, float gx, float gy, float gw, float gh,
+                                     float strength, float edgeW, float bright) {
+    WCDLensFieldActive = NULL;
+    if (w == 0 || h == 0) return NULL;
+    size_t count = w * h;
+    if (count > WCDGlassMaxFieldTexels) return NULL;
+    WCDLensTick++;
+    WCDLensFieldSlot *target = NULL;
+    for (int i = 0; i < WCDLensFieldSlots; i++) {
+        if (WCDLensFieldMatches(&WCDLensSlots[i], w, h, gx, gy, gw, gh, strength, edgeW, bright)) {
+            WCDLensFieldActive = WCDLensSlots[i].texels;
+            return WCDLensFieldActive;
+        }
+    }
+    // 找空槽，没有就占第一个（几何切换不频繁，命中率靠多槽保证）
+    for (int i = 0; i < WCDLensFieldSlots; i++) {
+        if (!WCDLensSlots[i].valid) {
+            target = &WCDLensSlots[i];
+            break;
+        }
+    }
+    if (!target) target = &WCDLensSlots[(WCDLensTick / 17) % WCDLensFieldSlots];
+    if (!target->texels || target->count < count) {
+        WCDLensTexel *buf = (WCDLensTexel *)realloc(target->texels, count * sizeof(WCDLensTexel));
+        if (!buf) {
+            target->valid = NO;
+            return NULL;
+        }
+        target->texels = buf;
+        target->count = count;
+    }
+    float radius = gh * 0.5f;
+    float halfH = gy + radius;
+    float ax0 = gx + radius;
+    float ax1 = gx + gw - radius;
+    if (ax1 < ax0) {
+        ax0 = ax1 = gx + gw * 0.5f;
+    }
+    WCDLensTexel *field = target->texels;
+    for (size_t y = 0; y < h; y++) {
+        float py = (float)y + 0.5f;
+        float dyc = py - halfH;
+        WCDLensTexel *fieldRow = field + y * w;
+        for (size_t x = 0; x < w; x++) {
+            WCDLensTexel *texel = fieldRow + x;
+            texel->ux = 0.0f;
+            texel->uy = 0.0f;
+            texel->amp = 0.0f;
+            texel->room = 0.0f;
+            texel->lift = 0.0f;
+            float pxc = (float)x + 0.5f;
+            float qx = pxc;
+            if (qx < ax0) qx = ax0;
+            if (qx > ax1) qx = ax1;
+            float dxc = pxc - qx;
+            float dist = sqrtf(dxc * dxc + dyc * dyc);
+            float depth = radius - dist;
+            if (depth <= 0.0f || depth >= edgeW) continue;
+            float t = 1.0f - depth / edgeW;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float amp = strength * powf(t, 2.2f);
+            float ux = 0.0f;
+            float uy = 0.0f;
+            if (dist > 0.001f) {
+                ux = dxc / dist;
+                uy = dyc / dist;
+            }
+            float room = 1.0e9f;
+            if (ux > 0.0001f) {
+                room = MIN(room, ((float)w - 1.0f - pxc) / ux);
+            } else if (ux < -0.0001f) {
+                room = MIN(room, pxc / -ux);
+            }
+            if (uy > 0.0001f) {
+                room = MIN(room, ((float)h - 1.0f - py) / uy);
+            } else if (uy < -0.0001f) {
+                room = MIN(room, py / -uy);
+            }
+            if (room < 0.0f) room = 0.0f;
+            if (amp > room) amp = room;
+            texel->ux = ux;
+            texel->uy = uy;
+            texel->amp = amp;
+            texel->room = room;
+            texel->lift = bright * t * t;
+        }
+    }
+    target->w = w;
+    target->h = h;
+    target->gx = gx;
+    target->gy = gy;
+    target->gw = gw;
+    target->gh = gh;
+    target->strength = strength;
+    target->edgeW = edgeW;
+    target->bright = bright;
+    target->valid = YES;
+    WCDLensFieldActive = field;
+    return field;
+}
+
 // 1.3.8：胶囊距离场驱动的位移折射（对应 Turrit 的 displacementMap / liquidGlassRadialKernel）
 // 边缘位移最大、中心为 0；R/B 通道位移量不同以产生轻微色散
 static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGRect glassRect, CGFloat strengthPt,
@@ -312,59 +449,41 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGRect glassRect, CGFloa
     float bright = (float)WCDGlassEdgeBrighten;
     unsigned char px[3][4];
 
+    // 1.3.15：几何不变时直接复用位移场，不再每帧逐像素重算
+    if (!WCDLensFieldFor(w, h, gx, gy, gw, gh, strength, edgeW, bright)) {
+        CGColorSpaceRelease(cs);
+        CGContextRelease(srcCtx);
+        free(srcBuf);
+        free(dstBuf);
+        return src;
+    }
     for (size_t y = 0; y < h; y++) {
         float py = (float)y + 0.5f;
-        float dyc = py - halfH;
         unsigned char *row = dstBuf + y * rowBytes;
+        const unsigned char *srcRow = srcBuf + y * rowBytes;
+        const WCDLensTexel *fieldRow = WCDLensFieldActive + y * w;
         for (size_t x = 0; x < w; x++) {
-            float pxc = (float)x + 0.5f;
-            float qx = pxc;
-            if (qx < ax0) qx = ax0;
-            if (qx > ax1) qx = ax1;
-            float dxc = pxc - qx;
-            float dist = sqrtf(dxc * dxc + dyc * dyc);
-            float depth = radius - dist;   // >0：在玻璃内部
+            const WCDLensTexel *texel = fieldRow + x;
             unsigned char *dst = row + x * 4;
-            // 玻璃外部像素与玻璃中部（远离边缘）原样保留：中部不位移、不额外模糊
-            if (depth <= 0.0f || depth >= edgeW) {
-                memcpy(dst, srcBuf + y * rowBytes + x * 4, 4);
+            // 玻璃外部与中部：原样保留，中部不位移
+            if (texel->amp <= 0.0f) {
+                memcpy(dst, srcRow + x * 4, 4);
                 continue;
             }
-            float t = 1.0f - depth / edgeW;   // 1 = 最外沿，0 = 折射带内边界
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.0f) t = 1.0f;
-            float amp = strength * powf(t, 2.2f);
-            float ux = 0.0f;
-            float uy = 0.0f;
-            if (dist > 0.001f) {
-                ux = dxc / dist;
-                uy = dyc / dist;
-            }
-            // 可用空间限制：位移只会把玻璃「外侧」像素拉进来，超出图像时按比例收敛，避免拉伸条纹
-            float room = 1.0e9f;
-            if (ux > 0.0001f) {
-                room = MIN(room, ((float)w - 1.0f - pxc) / ux);
-            } else if (ux < -0.0001f) {
-                room = MIN(room, pxc / -ux);
-            }
-            if (uy > 0.0001f) {
-                room = MIN(room, ((float)h - 1.0f - py) / uy);
-            } else if (uy < -0.0001f) {
-                room = MIN(room, py / -uy);
-            }
-            if (room < 0.0f) room = 0.0f;
-            if (amp > room) amp = room;
+            float ux = texel->ux;
+            float uy = texel->uy;
             // 三通道位移量不同 → 边缘色散
-            float amps[3] = {amp * (1.0f + chromaF), amp, amp * (1.0f - chromaF)};
+            float amps[3] = {texel->amp * (1.0f + chromaF), texel->amp,
+                             texel->amp * (1.0f - chromaF)};
             for (int c = 0; c < 3; c++) {
                 float a = amps[c];
-                if (a > room) a = room;
-                // 1.3.9：朝玻璃外侧取样，边缘才会呈现被压缩的背景带
-                float sx = pxc + ux * a - 0.5f;
+                if (a > texel->room) a = texel->room;
+                // 朝玻璃外侧取样，边缘才会呈现被压缩的背景带
+                float sx = (float)x + ux * a;
                 float sy = py + uy * a - 0.5f;
                 WCDGlassSampleBilinear(srcBuf, w, h, rowBytes, sx, sy, px[c]);
             }
-            float lift = bright * t * t;
+            float lift = texel->lift;
             float v0 = (float)px[0][0] + lift;
             float v1 = (float)px[1][1] + lift;
             float v2 = (float)px[2][2] + lift;
@@ -400,8 +519,14 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (CGRectIsNull(crop) || crop.size.width < 4.0 || crop.size.height < 4.0) return nil;
 
     CGFloat scale = MIN(UIScreen.mainScreen.scale, 2.0);
+    // 1.3.15：像素上限。采样图面积直接等于逐像素位移的耗时，宽/高任一超限就等比降 scale
+    if (crop.size.width > 1.0 && crop.size.height > 1.0) {
+        CGFloat capScale = WCDGlassMaxSamplePixels / MAX(crop.size.width, crop.size.height);
+        if (capScale < scale) scale = capScale;
+    }
+    if (scale < 0.9) scale = 0.9;
     if (!(weight > 0.01)) weight = 1.0;
-    weight = MAX(0.4, MIN(2.2, weight));
+    weight = MAX(0.4, MIN(2.0, weight));
     BOOL oldHidden = hideView ? hideView.hidden : NO;
     if (hideView) hideView.hidden = YES;
     UIImage *full = nil;
@@ -469,11 +594,13 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     // 1.3.9：把玻璃矩形换算到裁剪图像坐标系，位移以玻璃真实边缘为基准
     CGRect glassInImage = CGRectOffset(glassRectInSource, -crop.origin.x, -crop.origin.y);
     // 1.3.14: per-glass weight scales displacement / chroma / edge band
-    CGFloat edgeW = WCDGlassEdgeWidthPt * weight;
+    // 1.3.15：带宽与色散只做轻度放大 —— 它们的成本是直接叠在逐像素位移上的
+    CGFloat edgeW = WCDGlassEdgeWidthPt * (1.0 + (weight - 1.0) * 0.55);
     CGFloat edgeCap = MIN(CGRectGetWidth(glassInImage), CGRectGetHeight(glassInImage)) * 0.60;
     if (edgeCap > 1.0 && edgeW > edgeCap) edgeW = edgeCap;
-    CGFloat chroma = MIN(0.55, WCDGlassLensChroma * weight);
-    UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage, WCDGlassLensDisplacePt * weight,
+    CGFloat chroma = MIN(0.42, WCDGlassLensChroma * (1.0 + (weight - 1.0) * 0.45));
+    UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage,
+                                              WCDGlassLensDisplacePt * MIN(1.35, weight),
                                               chroma, edgeW);
     WCDSampleGlassOkCount++;
     if (WCDSampleGlassOkCount <= 3 || WCDSampleGlassOkCount % 60 == 0) {
@@ -499,6 +626,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 @property (nonatomic, assign) BOOL usesNativeGlassEffect;
 @property (nonatomic, assign) BOOL glassSquareCorners;
 @property (nonatomic, assign) CGFloat glassTintScale;
+// 1.3.15：外部需要知道这块玻璃到底抓到了真实采样图没有（菜单据此决定能否清掉系统底色）
+- (BOOL)glassHasSampledImage;
 @property (nonatomic, assign) BOOL glassFullBlur;
 // 1.3.13：导航按钮等小控件上的玻璃不投阴影，避免看起来像一块灰色底板
 @property (nonatomic, assign) BOOL glassSuppressesShadow;
@@ -838,14 +967,20 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
+- (BOOL)glassHasSampledImage {
+    return self.usesSampledBackdrop && _sampleView.image != nil;
+}
+
 - (void)refreshSampledBackdropForced:(BOOL)forced {
     if (!self.usesSampledBackdrop || _samplingBackdrop) return;
     UIView *root = _backdropRoot;
     if (!root || CGRectIsEmpty(_backdropRectInRoot)) return;
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval gap = forced ? WCDSampleGlassForceInterval : WCDSampleGlassScrollInterval;
-    if (!forced && WCDGlassSampleCost > 0.014) {
-        CFTimeInterval adaptive = WCDGlassSampleCost * 1.2;
+    // 1.3.15：采样一次超过 6ms 就开始自适应拉间隔，宁可玻璃更新慢一点也绝不吃掉滑动帧
+    if (!forced && WCDGlassSampleCost > 0.006) {
+        CFTimeInterval adaptive = WCDGlassSampleCost * 1.6 + 0.008;
+        if (adaptive > 0.16) adaptive = 0.16;
         if (adaptive > gap) gap = adaptive;
     }
     if (_lastSampleTime > 0.0 && now - _lastSampleTime < gap) return;
@@ -1328,7 +1463,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     UIView *tabWindow = tabBar.window;
     UIScrollView *tabSource = WCDLargestContentScrollView(tabWindow);
     if (tabSource && tabWindow) {
-        CGFloat tabPad = WCDGlassSamplePad * WCDTabGlassEffectWeight;
+        CGFloat tabPad = WCDGlassSamplePad * 0.85;
         CGRect tabPadInSource = [tabSource convertRect:CGRectInset(pillFrame, -tabPad, -tabPad)
                                               fromView:tabBar];
         if (CGRectGetWidth(tabPadInSource) > 12.0 && CGRectGetHeight(tabPadInSource) > 12.0) {
@@ -1686,7 +1821,9 @@ static WCDFauxGlassView *WCDChatFindSheet(UIView *host) {
 
 #pragma mark - Floating Menu Glass (iOS < 26)
 
-static const void *WCDMenuGlassKey = &WCDMenuGlassKey;
+// 1.3.15：原来的 WCDMenuGlassKey 一次性标记已废弃 —— 微信的菜单容器会被复用，
+// 标记导致第二次长按直接跳过（表现为「第一次有变化、第二次恢复原样」）。改为时间节流 + 幂等重挂。
+static const void *WCDMenuGlassTimeKey = &WCDMenuGlassTimeKey;
 
 static void WCDHideVisualEffects(UIView *view, NSInteger depth) {
     if (!view || depth > 4) return;
@@ -1733,20 +1870,16 @@ static BOOL WCDLooksLikeFloatingMenu(UIView *view) {
 
 static void WCDApplyMenuGlass(UIView *menu) {
     if (!WCDLooksLikeFloatingMenu(menu)) return;
-    if (objc_getAssociatedObject(menu, WCDMenuGlassKey)) return;
-    objc_setAssociatedObject(menu, WCDMenuGlassKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
     CGRect bounds = menu.bounds;
-    // 先清掉菜单自带的不透明底色 / 毛玻璃，玻璃才能透出背后聊天内容
-    if (CGColorGetAlpha(menu.backgroundColor.CGColor) > 0.02) menu.backgroundColor = UIColor.clearColor;
-    if (menu.layer.contents) menu.layer.contents = nil;
-    for (UIView *sub in menu.subviews) {
-        if (CGColorGetAlpha(sub.backgroundColor.CGColor) > 0.02) sub.backgroundColor = UIColor.clearColor;
-    }
-    WCDHideVisualEffects(menu, 0);
-    menu.clipsToBounds = NO;
+    if (CGRectIsEmpty(bounds)) return;
+    // 同一块菜单在 0.30s 内只处理一次（窗口 addSubview 扫描与触摸兜底扫描会重复打到这里）
+    NSNumber *stamp = objc_getAssociatedObject(menu, WCDMenuGlassTimeKey);
+    CFTimeInterval now = CACurrentMediaTime();
+    if (stamp && now - stamp.doubleValue < 0.15) return;
+    objc_setAssociatedObject(menu, WCDMenuGlassTimeKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     WCDFauxGlassView *glass = WCDOwnedGlass(menu);
+    BOOL fresh = (glass == nil);
     if (!glass) {
         glass = [[WCDFauxGlassView alloc] initWithFrame:bounds];
         glass.tag = WCDFauxGlassTag;
@@ -1755,22 +1888,39 @@ static void WCDApplyMenuGlass(UIView *menu) {
     glass.frame = bounds;
     glass.glassSquareCorners = NO;
     glass.glassCornerRadius = WCDMenuGlassCornerRadius;
-    glass.glassTintScale = 0.55;
+    glass.glassTintScale = 0.72;   // 菜单要比输入栏更实一点，文字压在上面才清楚
     glass.glassEffectWeight = WCDMenuGlassEffectWeight;
     [menu sendSubviewToBack:glass];
 
+    // 先抓真实采样；只有抓到了才清系统底色，否则菜单会变成一块没有内容依托的纯透明板
+    BOOL sampled = NO;
     UIScrollView *source = WCDContentScrollViewForMenu(menu);
     if (source) {
-        CGFloat pad = WCDGlassSamplePad * 0.75;
+        CGFloat pad = WCDGlassSamplePad * 0.55;
         CGRect padInSource = [source convertRect:CGRectInset(bounds, -pad, -pad) fromView:menu];
         if (CGRectGetWidth(padInSource) > 12.0 && CGRectGetHeight(padInSource) > 12.0) {
             glass.usesSampledBackdrop = YES;
-            [glass attachBackdropRoot:source scroll:source rectInRoot:padInSource inset:pad];
+            // 菜单是静态的，不挂 contentOffset 观察，避免背后列表滚动时反复重采样
+            [glass attachBackdropRoot:source scroll:nil rectInRoot:padInSource inset:pad];
+            sampled = [glass glassHasSampledImage];
         }
     }
-    WCDChatLog([NSString stringWithFormat:@"menu glass cls=%@ size=%.0fx%.0f sampled=%@",
+    if (sampled) {
+        // 清掉菜单自带的不透明底色 / 毛玻璃，玻璃才能透出背后聊天内容
+        if (CGColorGetAlpha(menu.backgroundColor.CGColor) > 0.02) menu.backgroundColor = UIColor.clearColor;
+        if (menu.layer.contents) menu.layer.contents = nil;
+        for (UIView *sub in menu.subviews) {
+            if (sub == glass) continue;
+            if (CGColorGetAlpha(sub.backgroundColor.CGColor) > 0.02) sub.backgroundColor = UIColor.clearColor;
+        }
+        WCDHideVisualEffects(menu, 0);
+    } else {
+        glass.usesSampledBackdrop = NO;
+    }
+    menu.clipsToBounds = NO;
+    WCDChatLog([NSString stringWithFormat:@"menu glass cls=%@ size=%.0fx%.0f fresh=%@ sampled=%@",
                 NSStringFromClass(menu.class), bounds.size.width, bounds.size.height,
-                glass.usesSampledBackdrop ? @"Y" : @"N"]);
+                fresh ? @"Y" : @"N", sampled ? @"Y" : @"N"]);
 }
 
 static void WCDScanFloatingMenu(UIView *view, NSInteger depth) {
@@ -1791,18 +1941,46 @@ static void WCDScanAllWindowsForMenu(void) {
     }
 }
 
+// 1.3.15：扫描节流。列表滚动时 cell 复用会高频 addSubview，
+// 旧实现每次都排两次全树扫描，是滑动卡顿的第二个来源；现在合并成每次最多两次、且带最小间隔。
+static void WCDScheduleMenuScan(CFTimeInterval delay, CFTimeInterval *last, CFTimeInterval minGap) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (*last > 0.0 && now - *last < minGap) return;
+    *last = now;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WCDScanAllWindowsForMenu();
+    });
+}
+
 static void (*WCDOriginalWindowDidAddSubview)(id, SEL, UIView *);
 static void WCDHookWindowDidAddSubview(id self, SEL selector, UIView *view) {
     if (WCDOriginalWindowDidAddSubview) WCDOriginalWindowDidAddSubview(self, selector, view);
     if (!view || !WCDIsBelowIOS26()) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        WCDScanFloatingMenu(view, 0);
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        WCDScanFloatingMenu(view, 0);
-    });
+    static CFTimeInterval lastQuickScan = 0.0;
+    static CFTimeInterval lastSlowScan = 0.0;
+    // 只扫新加进来这棵子树就够（菜单通常整体 attach 进来），省掉全窗口遍历
+    if (WCDLooksLikeFloatingMenu(view)) {
+        WCDApplyMenuGlass(view);
+        // 刚 attach 时往往还没布局（bounds 为空），补一次延迟重挂，保证第一次长按就成型
+        __weak UIView *weakMenu = view;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *strongMenu = weakMenu;
+            if (strongMenu && strongMenu.window) WCDApplyMenuGlass(strongMenu);
+        });
+        return;
+    }
+    if (CACurrentMediaTime() - lastQuickScan >= 0.08) {
+        lastQuickScan = CACurrentMediaTime();
+        __weak UIView *weakView = view;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIView *strongView = weakView;
+            if (strongView) WCDScanFloatingMenu(strongView, 0);
+        });
+    }
+    WCDScheduleMenuScan(0.22, &lastSlowScan, 0.30);
 }
 
 static void (*WCDOriginalApplicationSendEvent)(id, SEL, UIEvent *);
@@ -1815,15 +1993,9 @@ static void WCDHookApplicationSendEvent(id self, SEL selector, UIEvent *event) {
         if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
     }
     if (!began) return;
+    // 1.3.15：兜底扫描节流放宽到 0.9s/次，滑动时不再被这个定时全窗遍历拖慢
     static CFTimeInterval lastMenuScan = 0.0;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (now - lastMenuScan < 0.25) return;
-    lastMenuScan = now;
-    // \u957f\u6309\u83dc\u5355\u5728\u6309\u4e0b\u540e 0.5s \u5de6\u53f3\u5f39\u51fa\uff0c\u5ef6\u65f6\u626b\u4e00\u6b21\u515c\u5e95
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        WCDScanAllWindowsForMenu();
-    });
+    WCDScheduleMenuScan(0.55, &lastMenuScan, 0.90);
 }
 
 static void WCDPrepareChatBackdrop(UIView *inputBar) {
