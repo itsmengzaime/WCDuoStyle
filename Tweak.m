@@ -202,9 +202,12 @@ static const CGFloat WCDMenuGlassCornerRadius = 13.0;
 // 1.3.16：菜单磨砂。1.3.15 的采样图只是 2.4pt*1.3 的轻模糊 + 16% 白膜，
 // 清掉菜单自身底色后等于是把背后聊天内容原样透上来（用户看到的「玻璃透出了底色」）。
 // 真实系统菜单是厚磨砂：模糊半径放大 3 倍，再叠一层半透明磨砂底，内容只剩色团。
+// 1.3.19：菜单外壳彻底去底色（老板要求露出最下方的聊天对话），
+// 白字对比不再靠「保留 55% 原灰底」，改由磨砂压暗层承担：暗色模式叠 26% 黑、亮色模式叠 34% 白，
+// 底色本身清零，背后聊天内容真实透出来，白字/白图标也还压得住。
 static const CGFloat WCDMenuGlassBlurBoost = 0.7;
-static const CGFloat WCDMenuGlassFrostLight = 0.06;
-static const CGFloat WCDMenuGlassFrostDark = 0.04;
+static const CGFloat WCDMenuGlassFrostLight = 0.34;
+static const CGFloat WCDMenuGlassFrostDark = 0.26;
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
 static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
 static int WCDSampleGlassOkCount = 0;
@@ -761,11 +764,12 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         // 1.3.16：菜单专用磨砂底。压在采样图之上，让「透出来的内容」只剩色团没有可辨认的文字
         _frostView = [[UIView alloc] initWithFrame:CGRectZero];
         _frostView.userInteractionEnabled = NO;
+        // 1.3.19：磨砂层从「浅白 6%」改成真正的压暗/压亮层 —— 底色清零后靠它给白字撑对比
         _frostView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
             if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                return [UIColor colorWithWhite:0.12 alpha:1.0];
+                return [UIColor colorWithWhite:0.0 alpha:1.0];
             }
-            return [UIColor colorWithWhite:0.97 alpha:1.0];
+            return [UIColor colorWithWhite:0.88 alpha:1.0];
         }];
         _frostView.layer.cornerCurve = kCACornerCurveContinuous;
         _frostView.hidden = YES;
@@ -1968,13 +1972,20 @@ static BOOL WCDLooksLikeFloatingMenu(UIView *view) {
 // 只清底色不动图标文字，玻璃才能真透出后面聊天内容。
 // 1.3.18：不再把菜单外壳整块清成透明 —— 微信菜单是白字/白图标，底色一清空就压在亮色聊天内容上，
 // 字直接糊掉看不清。改成「保留原色、把透明度压到 55%」，背后内容透出来，文字对比度也还在。
+// 1.3.19：菜单外壳彻底清成透明（老板要求露出最下方的聊天对话），但仍然只碰「底色」，
+// 绝不碰内容层 —— 1.3.18 在这里把 layer.contents 清空、把材质视图 alpha 打到 0.45，
+// 正是「文字刚开始闪一下也看不清，然后就没有了」的直接原因。
+static char WCDMenuChromeStampKey;
+
 static void WCDClearMenuChromeDepth(UIView *view, UIView *glass, NSInteger depth) {
     if (!view || depth > 3 || view == glass) return;
     UIColor *bg = view.backgroundColor;
-    CGFloat a = bg ? CGColorGetAlpha(bg.CGColor) : 0.0;
-    if (a > 0.02) view.backgroundColor = [bg colorWithAlphaComponent:MAX(0.22, a * 0.55)];
-    if (view.layer.contents) view.layer.contents = nil;
-    if ([view isKindOfClass:UIVisualEffectView.class]) view.alpha = 0.45;
+    if (bg && CGColorGetAlpha(bg.CGColor) > 0.02) view.backgroundColor = UIColor.clearColor;
+    if ([view isKindOfClass:UIVisualEffectView.class]) {
+        // 那块原生灰底就是这条系统材质；effect 置 nil 只摘掉材质，材质视图内部的文字/图标照常显示
+        ((UIVisualEffectView *)view).effect = nil;
+    }
+    if ([view isKindOfClass:UIImageView.class]) return;  // 图标本体，不再往下钻
     for (UIView *sub in view.subviews) {
         if (sub == glass) continue;
         WCDClearMenuChromeDepth(sub, glass, depth + 1);
@@ -1982,6 +1993,12 @@ static void WCDClearMenuChromeDepth(UIView *view, UIView *glass, NSInteger depth
 }
 
 static void WCDClearMenuChrome(UIView *menu, UIView *glass) {
+    // 同一次弹出里只清一遍：0.05/0.16/0.34s 的补采会反复打到这里，
+    // 旧代码每次都拿当前色再乘 0.55，几轮叠乘后底色被乘到接近全透明，看起来就是「闪一下然后没了」。
+    NSNumber *stamp = objc_getAssociatedObject(glass, &WCDMenuChromeStampKey);
+    CFTimeInterval now = CACurrentMediaTime();
+    if (stamp && now - stamp.doubleValue < 1.2) return;
+    objc_setAssociatedObject(glass, &WCDMenuChromeStampKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     WCDClearMenuChromeDepth(menu, glass, 0);
     menu.clipsToBounds = NO;
 }
