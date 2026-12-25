@@ -171,11 +171,18 @@ static const CGFloat WCDSampleGlassBlurRadius = 2.4;       // 1.3.9：玻璃主�
 static const CGFloat WCDSampleGlassRefractionScale = 1.045; // 轻微放大模拟折射
 static const CGFloat WCDSampleGlassTintAlphaLight = 0.16;  // 1.3.9：拉低白膜，避免糊成一片
 static const CGFloat WCDSampleGlassTintAlphaDark = 0.12;
-static const CFTimeInterval WCDSampleGlassForceInterval = 0.06;
-// 1.3.15：滚动刷新从 28ms 放宽到 65ms。玻璃本身是重模糊 + 位移，35fps 重采样除了吃掉主线程没有视觉收益
-static const CFTimeInterval WCDSampleGlassScrollInterval = 0.065;
-// 1.3.15：单张采样图最长边像素上限（位移是纯 CPU 逐像素，像素量直接等于耗时）
+static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
+// 1.3.16：滚动中固定 45ms 刷新，不再让自适应把间隔拉到 160ms。
+// 1.3.15 的做法是「采样超 6ms 就降频」，快速滑动时采样图长期停在旧帧，
+// 底栏边缘那条位移带里就是一张不动的旧图 —— 用户看到的就是「底栏卡住、边缘有东西卡着不动」。
+// 现在滚动期用低分辨率 + 关折射把成本压下来，保证采样始终跟手；停手后再补一张高质量图。
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.045;
+// 1.3.16：单张采样图最长边像素上限。静止 640px，滚动中 300px
 static const CGFloat WCDGlassMaxSamplePixels = 640.0;
+static const CGFloat WCDGlassScrollSamplePixels = 300.0;
+// 1.3.16：折射带最多占玻璃短边比例。1.3.15 的 0.60 让 56pt 高的底栏胶囊整条都是位移带，
+// 内容既跟不上滚动又被压缩，视觉上就是「边缘卡着一块东西」。收到 0.34 后中部留出清晰区。
+static const CGFloat WCDGlassEdgeBandMaxRatio = 0.34;
 // 1.3.15：位移场缓存上限，超出则不缓存、放弃本帧折射，避免大图吃内存
 static const size_t WCDGlassMaxFieldTexels = 200 * 1024;
 
@@ -190,8 +197,14 @@ static const CGFloat WCDGlassCapsuleSideInset = 6.0;      // 胶囊左右内缩
 // 1.3.14：采样玻璃效果权重（1.0 为 1.3.9 基准，越大模糊/位移/折射带越重）
 static const CGFloat WCDChatGlassEffectWeight = 1.30;   // 聊天输入栏玻璃，滑到边缘时压缩感更明显
 static const CGFloat WCDTabGlassEffectWeight = 1.18;    // 底部 TabBar 胶囊
-static const CGFloat WCDMenuGlassEffectWeight = 1.22;   // 长按对话记录弹出菜单
+static const CGFloat WCDMenuGlassEffectWeight = 1.30;   // 长按对话记录弹出菜单
 static const CGFloat WCDMenuGlassCornerRadius = 13.0;
+// 1.3.16：菜单磨砂。1.3.15 的采样图只是 2.4pt*1.3 的轻模糊 + 16% 白膜，
+// 清掉菜单自身底色后等于是把背后聊天内容原样透上来（用户看到的「玻璃透出了底色」）。
+// 真实系统菜单是厚磨砂：模糊半径放大 3 倍，再叠一层半透明磨砂底，内容只剩色团。
+static const CGFloat WCDMenuGlassBlurBoost = 3.0;
+static const CGFloat WCDMenuGlassFrostLight = 0.46;
+static const CGFloat WCDMenuGlassFrostDark = 0.36;
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
 static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
 static int WCDSampleGlassOkCount = 0;
@@ -511,7 +524,8 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGRect glassRect, CGFloa
 
 // 从视图层级里把矩形区域抓成图，做高斯模糊 + 位移折射后返回；hideView 抓图期间临时隐藏，避免自采样。
 static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource,
-                                           CGRect glassRectInSource, CGFloat weight) {
+                                           CGRect glassRectInSource, CGFloat weight,
+                                           CGFloat maxPixels, BOOL lensEnabled, CGFloat blurBoost) {
     if (!source || CGRectIsEmpty(rectInSource)) return nil;
     CGRect bounds = source.bounds;
     if (CGRectIsEmpty(bounds)) return nil;
@@ -519,14 +533,16 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (CGRectIsNull(crop) || crop.size.width < 4.0 || crop.size.height < 4.0) return nil;
 
     CGFloat scale = MIN(UIScreen.mainScreen.scale, 2.0);
-    // 1.3.15：像素上限。采样图面积直接等于逐像素位移的耗时，宽/高任一超限就等比降 scale
+    // 1.3.16：像素上限由调用方给（滚动中 300px / 静止 640px），宽高任一超限等比降 scale
+    if (!(maxPixels > 40.0)) maxPixels = WCDGlassMaxSamplePixels;
     if (crop.size.width > 1.0 && crop.size.height > 1.0) {
-        CGFloat capScale = WCDGlassMaxSamplePixels / MAX(crop.size.width, crop.size.height);
+        CGFloat capScale = maxPixels / MAX(crop.size.width, crop.size.height);
         if (capScale < scale) scale = capScale;
     }
     if (scale < 0.9) scale = 0.9;
     if (!(weight > 0.01)) weight = 1.0;
     weight = MAX(0.4, MIN(2.0, weight));
+    if (!(blurBoost > 0.05)) blurBoost = 1.0;
     BOOL oldHidden = hideView ? hideView.hidden : NO;
     if (hideView) hideView.hidden = YES;
     UIImage *full = nil;
@@ -580,7 +596,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
     if (!blur) return full;
     [blur setValue:clamped forKey:kCIInputImageKey];
-    [blur setValue:@(WCDSampleGlassBlurRadius * weight * scale) forKey:kCIInputRadiusKey];
+    [blur setValue:@(WCDSampleGlassBlurRadius * weight * blurBoost * scale) forKey:kCIInputRadiusKey];
     CIImage *blurred = blur.outputImage;
     if (!blurred) return full;
     CIImage *cropped = [blurred imageByCroppingToRect:ci.extent];
@@ -595,8 +611,18 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     CGRect glassInImage = CGRectOffset(glassRectInSource, -crop.origin.x, -crop.origin.y);
     // 1.3.14: per-glass weight scales displacement / chroma / edge band
     // 1.3.15：带宽与色散只做轻度放大 —— 它们的成本是直接叠在逐像素位移上的
+    // 1.3.16：滚动中不跑折射。位移带里装的是「采样那一刻」的内容，滚动越快越像一块贴死不动的旧图，
+    // 停手后再由 settle 重采样补回高质量折射，两边都不牺牲。
+    if (!lensEnabled) {
+        WCDSampleGlassOkCount++;
+        if (WCDSampleGlassOkCount % 120 == 0) {
+            WCDChatLog([NSString stringWithFormat:@"sample ok(no-lens) count=%d crop=%.0fx%.0f scale=%.1f",
+                        WCDSampleGlassOkCount, crop.size.width, crop.size.height, scale]);
+        }
+        return image;
+    }
     CGFloat edgeW = WCDGlassEdgeWidthPt * (1.0 + (weight - 1.0) * 0.55);
-    CGFloat edgeCap = MIN(CGRectGetWidth(glassInImage), CGRectGetHeight(glassInImage)) * 0.60;
+    CGFloat edgeCap = MIN(CGRectGetWidth(glassInImage), CGRectGetHeight(glassInImage)) * WCDGlassEdgeBandMaxRatio;
     if (edgeCap > 1.0 && edgeW > edgeCap) edgeW = edgeCap;
     CGFloat chroma = MIN(0.42, WCDGlassLensChroma * (1.0 + (weight - 1.0) * 0.45));
     UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage,
@@ -629,6 +655,13 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 // 1.3.15：外部需要知道这块玻璃到底抓到了真实采样图没有（菜单据此决定能否清掉系统底色）
 - (BOOL)glassHasSampledImage;
 @property (nonatomic, assign) BOOL glassFullBlur;
+// 1.3.16：采样图模糊倍数（菜单要厚磨砂，输入栏/底栏保持 1.0）
+@property (nonatomic, assign) CGFloat glassBlurBoost;
+// 1.3.16：采样图之上的半透明磨砂底（0 = 关闭）。菜单靠它压住背后内容，避免「玻璃透出底色」
+@property (nonatomic, assign) CGFloat glassFrost;
+@property (nonatomic, strong) UIView *frostView;
+// 1.3.16：滚动停止后补一次高质量采样用的计时令牌
+@property (nonatomic, assign) NSUInteger settleToken;
 // 1.3.13：导航按钮等小控件上的玻璃不投阴影，避免看起来像一块灰色底板
 @property (nonatomic, assign) BOOL glassSuppressesShadow;
 // 1.3.7 采样玻璃
@@ -649,6 +682,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
 - (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect inset:(CGFloat)inset;
 - (void)refreshSampledBackdropForced:(BOOL)forced;
+- (void)scheduleSettleSample;
+- (BOOL)backdropIsScrolling;
 @end
 
 @implementation WCDFauxGlassView
@@ -662,6 +697,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         self.clipsToBounds = NO;
         _glassTintScale = 1.0;
         _glassEffectWeight = 1.0;
+        _glassBlurBoost = 1.0;
+        _glassFrost = 0.0;
 
         UIVisualEffect *effect = nil;
         if (!WCDIsBelowIOS26()) {
@@ -715,6 +752,19 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         _sampleTintView.layer.cornerCurve = kCACornerCurveContinuous;
         _sampleTintView.hidden = YES;
         [_clipView insertSubview:_sampleTintView aboveSubview:_sampleView];
+
+        // 1.3.16：菜单专用磨砂底。压在采样图之上，让「透出来的内容」只剩色团没有可辨认的文字
+        _frostView = [[UIView alloc] initWithFrame:CGRectZero];
+        _frostView.userInteractionEnabled = NO;
+        _frostView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithWhite:0.12 alpha:1.0];
+            }
+            return [UIColor colorWithWhite:0.97 alpha:1.0];
+        }];
+        _frostView.layer.cornerCurve = kCACornerCurveContinuous;
+        _frostView.hidden = YES;
+        [_clipView insertSubview:_frostView aboveSubview:_sampleTintView];
 
         if (!_usesNativeGlassEffect) {
             _tintOverlay = [[UIView alloc] initWithFrame:CGRectZero];
@@ -810,6 +860,12 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         BOOL sampled = self.usesSampledBackdrop && _sampleView.image != nil;
         _sampleView.hidden = !sampled;
         _sampleTintView.hidden = !sampled;
+        if (_frostView) {
+            _frostView.frame = bounds;
+            _frostView.layer.cornerRadius = radius;
+            _frostView.alpha = MAX(0.0, MIN(1.0, _glassFrost));
+            _frostView.hidden = !(sampled && _glassFrost > 0.01);
+        }
     }
     if (_clipView.layer.cornerRadius != radius) {
         _clipView.layer.cornerRadius = radius;
@@ -962,6 +1018,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
                        context:(void *)context {
     if ([keyPath isEqualToString:@"contentOffset"]) {
         [self refreshSampledBackdropForced:NO];
+        [self scheduleSettleSample];
         return;
     }
     [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
@@ -971,16 +1028,41 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     return self.usesSampledBackdrop && _sampleView.image != nil;
 }
 
+- (BOOL)backdropIsScrolling {
+    UIScrollView *scroll = _backdropScroll;
+    if (!scroll) return NO;
+    return scroll.isDragging || scroll.isDecelerating;
+}
+
+// 1.3.16：滚动结束后补一次高质量采样。
+// 滚动期为了跟手用的是低分辨率 + 无折射图，停手后必须换回完整玻璃，否则底栏会一直停在「平糊」状态。
+- (void)scheduleSettleSample {
+    NSUInteger token = (++_settleToken);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WCDFauxGlassView *glass = weakSelf;
+        if (!glass || glass.settleToken != token) return;
+        if ([glass backdropIsScrolling]) {
+            [glass scheduleSettleSample];
+            return;
+        }
+        [glass refreshSampledBackdropForced:YES];
+    });
+}
+
 - (void)refreshSampledBackdropForced:(BOOL)forced {
     if (!self.usesSampledBackdrop || _samplingBackdrop) return;
     UIView *root = _backdropRoot;
     if (!root || CGRectIsEmpty(_backdropRectInRoot)) return;
+    BOOL scrolling = [self backdropIsScrolling];
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval gap = forced ? WCDSampleGlassForceInterval : WCDSampleGlassScrollInterval;
-    // 1.3.15：采样一次超过 6ms 就开始自适应拉间隔，宁可玻璃更新慢一点也绝不吃掉滑动帧
-    if (!forced && WCDGlassSampleCost > 0.006) {
+    // 1.3.16：只有静止时（程序化刷新）才允许自适应降频，且上限收到 0.10s。
+    // 滚动中一旦降频，采样图就会停在旧帧，底栏边缘那条位移带立刻变成「卡住不动的图」。
+    if (!forced && !scrolling && WCDGlassSampleCost > 0.006) {
         CFTimeInterval adaptive = WCDGlassSampleCost * 1.6 + 0.008;
-        if (adaptive > 0.16) adaptive = 0.16;
+        if (adaptive > 0.10) adaptive = 0.10;
         if (adaptive > gap) gap = adaptive;
     }
     if (_lastSampleTime > 0.0 && now - _lastSampleTime < gap) return;
@@ -989,7 +1071,11 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     CFTimeInterval sampleT0 = CACurrentMediaTime();
     UIImage *image = WCDCaptureSampleGlassImage(root, self, _backdropRectInRoot,
                                                 _backdropGlassRectInSource,
-                                                self.glassEffectWeight);
+                                                self.glassEffectWeight,
+                                                scrolling ? WCDGlassScrollSamplePixels
+                                                          : WCDGlassMaxSamplePixels,
+                                                !scrolling,
+                                                self.glassBlurBoost);
     CFTimeInterval sampleCost = CACurrentMediaTime() - sampleT0;
     WCDGlassSampleCost = WCDGlassSampleCost > 0.0 ? (WCDGlassSampleCost * 0.8 + sampleCost * 0.2)
                                                  : sampleCost;
@@ -998,6 +1084,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     _sampleView.image = image;
     _sampleView.hidden = NO;
     _sampleTintView.hidden = NO;
+    if (_frostView && _glassFrost > 0.01) _frostView.hidden = NO;
     _blurView.alpha = 0.0;
     [self setNeedsLayout];
 }
@@ -1463,7 +1550,9 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     UIView *tabWindow = tabBar.window;
     UIScrollView *tabSource = WCDLargestContentScrollView(tabWindow);
     if (tabSource && tabWindow) {
-        CGFloat tabPad = WCDGlassSamplePad * 0.85;
+        // 1.3.16：外扩从 0.85 收到 0.72。底栏离屏幕底边近，外扩过大会把大量屏外像素拉进来，
+        // 滚动时这些边缘像素既没内容可跟、又被位移带放大，视觉上就是「边缘卡着一块东西」。
+        CGFloat tabPad = WCDGlassSamplePad * 0.72;
         CGRect tabPadInSource = [tabSource convertRect:CGRectInset(pillFrame, -tabPad, -tabPad)
                                               fromView:tabBar];
         if (CGRectGetWidth(tabPadInSource) > 12.0 && CGRectGetHeight(tabPadInSource) > 12.0) {
@@ -1890,6 +1979,11 @@ static void WCDApplyMenuGlass(UIView *menu) {
     glass.glassCornerRadius = WCDMenuGlassCornerRadius;
     glass.glassTintScale = 0.72;   // 菜单要比输入栏更实一点，文字压在上面才清楚
     glass.glassEffectWeight = WCDMenuGlassEffectWeight;
+    // 1.3.16：菜单走厚磨砂 —— 模糊放大 3 倍 + 半透明磨砂底，
+    // 否则清掉系统底色后背后聊天内容会整片透上来（就是用户说的「玻璃透出了底色」）
+    glass.glassBlurBoost = WCDMenuGlassBlurBoost;
+    glass.glassFrost = (menu.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark)
+        ? WCDMenuGlassFrostDark : WCDMenuGlassFrostLight;
     [menu sendSubviewToBack:glass];
 
     // 先抓真实采样；只有抓到了才清系统底色，否则菜单会变成一块没有内容依托的纯透明板

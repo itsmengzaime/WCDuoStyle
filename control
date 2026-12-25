@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.15
+Version: 1.3.16
 Architecture: iphoneos-arm64
-Description: 1.3.15 performance fix + long-press menu glass repair: refraction lens displacement field is now cached (per-geometry, multi-slot) instead of being recomputed per pixel every frame, sampled backdrop resolution is capped and the scroll refresh interval is relaxed with adaptive throttling, and floating-menu scanning is rate limited so cell reuse no longer triggers full-tree sweeps (scroll smoothness restored); long-press menu glass now re-applies idempotently on every long press instead of once, and only clears the native menu background after a real backdrop sample succeeds
+Description: 1.3.16 tab bar scroll fix + long-press menu frost: the sampled backdrop no longer throttles itself during scrolling (1.3.15 stretched the refresh interval up to 160ms whenever a sample cost more than 6ms, so a fast swipe left the lens band showing one frozen old frame - the tab bar looked stuck and its edge looked like something nailed in place); scrolling now samples at a fixed 45ms with a 300px resolution cap and refraction switched off, then a settle pass re-samples a full-quality lens image once the finger stops; the lens band is also capped at 34 percent of the glass short side instead of 60 percent so the middle keeps a clear window, and the tab bar backdrop inset is trimmed from 0.85 to 0.72; the long-press menu glass is now a real thick frosted panel (blur radius tripled plus a translucent frost layer) so it no longer shows the chat content behind it after the native menu background is cleared
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
