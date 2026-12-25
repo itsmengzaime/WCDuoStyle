@@ -176,7 +176,7 @@ static const CFTimeInterval WCDSampleGlassForceInterval = 0.05;
 // 1.3.15 的做法是「采样超 6ms 就降频」，快速滑动时采样图长期停在旧帧，
 // 底栏边缘那条位移带里就是一张不动的旧图 —— 用户看到的就是「底栏卡住、边缘有东西卡着不动」。
 // 现在滚动期用低分辨率 + 关折射把成本压下来，保证采样始终跟手；停手后再补一张高质量图。
-static const CFTimeInterval WCDSampleGlassScrollInterval = 0.045;
+static const CFTimeInterval WCDSampleGlassScrollInterval = 0.075;
 // 1.3.16：单张采样图最长边像素上限。静止 640px，滚动中 300px
 static const CGFloat WCDGlassMaxSamplePixels = 640.0;
 static const CGFloat WCDGlassScrollSamplePixels = 300.0;
@@ -202,9 +202,9 @@ static const CGFloat WCDMenuGlassCornerRadius = 13.0;
 // 1.3.16：菜单磨砂。1.3.15 的采样图只是 2.4pt*1.3 的轻模糊 + 16% 白膜，
 // 清掉菜单自身底色后等于是把背后聊天内容原样透上来（用户看到的「玻璃透出了底色」）。
 // 真实系统菜单是厚磨砂：模糊半径放大 3 倍，再叠一层半透明磨砂底，内容只剩色团。
-static const CGFloat WCDMenuGlassBlurBoost = 1.5;
-static const CGFloat WCDMenuGlassFrostLight = 0.12;
-static const CGFloat WCDMenuGlassFrostDark = 0.08;
+static const CGFloat WCDMenuGlassBlurBoost = 0.7;
+static const CGFloat WCDMenuGlassFrostLight = 0.06;
+static const CGFloat WCDMenuGlassFrostDark = 0.04;
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
 static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
 static int WCDSampleGlassOkCount = 0;
@@ -554,7 +554,9 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:crop format:format];
         full = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
             CGContextTranslateCTM(context.CGContext, -crop.origin.x, -crop.origin.y);
-            [source drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
+            // 1.3.18：只光栅化 crop 那一小块。旧代码虽然只保留 crop 结果，但每次都把整个 window 重绘一遍，
+            // 好友列表这种整屏滚动时就成了稳定掉帧的来源。
+            [source drawViewHierarchyInRect:crop afterScreenUpdates:NO];
         }];
         if (WCDGlassImageLooksEmpty(full)) full = nil;
         if (!full) {
@@ -1079,7 +1081,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
                                                 scrolling ? WCDGlassScrollSamplePixels
                                                           : WCDGlassMaxSamplePixels,
                                                 !scrolling,
-                                                self.glassBlurBoost);
+                                                scrolling ? MIN(self.glassBlurBoost, 0.55)
+                                                          : self.glassBlurBoost);
     CFTimeInterval sampleCost = CACurrentMediaTime() - sampleT0;
     WCDGlassSampleCost = WCDGlassSampleCost > 0.0 ? (WCDGlassSampleCost * 0.8 + sampleCost * 0.2)
                                                  : sampleCost;
@@ -1963,11 +1966,15 @@ static BOOL WCDLooksLikeFloatingMenu(UIView *view) {
 
 // 1.3.17：递归清掉菜单自带的不透明外壳（含深层容器和 UIVisualEffectView），
 // 只清底色不动图标文字，玻璃才能真透出后面聊天内容。
+// 1.3.18：不再把菜单外壳整块清成透明 —— 微信菜单是白字/白图标，底色一清空就压在亮色聊天内容上，
+// 字直接糊掉看不清。改成「保留原色、把透明度压到 55%」，背后内容透出来，文字对比度也还在。
 static void WCDClearMenuChromeDepth(UIView *view, UIView *glass, NSInteger depth) {
     if (!view || depth > 3 || view == glass) return;
-    if (CGColorGetAlpha(view.backgroundColor.CGColor) > 0.02) view.backgroundColor = UIColor.clearColor;
+    UIColor *bg = view.backgroundColor;
+    CGFloat a = bg ? CGColorGetAlpha(bg.CGColor) : 0.0;
+    if (a > 0.02) view.backgroundColor = [bg colorWithAlphaComponent:MAX(0.22, a * 0.55)];
     if (view.layer.contents) view.layer.contents = nil;
-    if ([view isKindOfClass:UIVisualEffectView.class]) view.hidden = YES;
+    if ([view isKindOfClass:UIVisualEffectView.class]) view.alpha = 0.45;
     for (UIView *sub in view.subviews) {
         if (sub == glass) continue;
         WCDClearMenuChromeDepth(sub, glass, depth + 1);
@@ -1976,7 +1983,6 @@ static void WCDClearMenuChromeDepth(UIView *view, UIView *glass, NSInteger depth
 
 static void WCDClearMenuChrome(UIView *menu, UIView *glass) {
     WCDClearMenuChromeDepth(menu, glass, 0);
-    WCDHideVisualEffects(menu, 0);
     menu.clipsToBounds = NO;
 }
 
@@ -2000,7 +2006,7 @@ static void WCDApplyMenuGlass(UIView *menu) {
     glass.frame = bounds;
     glass.glassSquareCorners = NO;
     glass.glassCornerRadius = WCDMenuGlassCornerRadius;
-    glass.glassTintScale = 0.34;   // 菜单要比输入栏更实一点，文字压在上面才清楚
+    glass.glassTintScale = 0.62;   // 菜单要比输入栏更实一点，文字压在上面才清楚
     glass.glassEffectWeight = WCDMenuGlassEffectWeight;
     // 1.3.16：菜单走厚磨砂 —— 模糊放大 3 倍 + 半透明磨砂底，
     // 否则清掉系统底色后背后聊天内容会整片透上来（就是用户说的「玻璃透出了底色」）

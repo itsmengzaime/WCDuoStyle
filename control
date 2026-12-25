@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.17
+Version: 1.3.18
 Architecture: iphoneos-arm64
-Description: 1.3.17 long-press menu true transparent glass: the menu was still showing a flat gray panel because the first-frame backdrop sample usually came back empty (the chat list is not on screen yet when the menu is added), and an empty sample made the tweak keep the native opaque menu background; empty samples are now retried at 0.05s, 0.16s and 0.34s and the chrome is cleared as soon as one lands, the menu frost drops from 46 percent to 12 percent and the blur boost from 3.0 to 1.5 so the chat behind really shows through instead of being smeared into solid gray, the menu white film is scaled to 0.45 and the tint from 0.72 to 0.34, and clearing now walks nested containers and visual effect views instead of only the direct subviews so no opaque shell is left behind the glass
+Description: 1.3.18 two regressions from 1.3.17 fixed: (1) friend list scrolling still dropped frames because every backdrop sample rasterised the whole window and then threw away everything except the bar-sized crop; the capture now rasterises only the crop rect, the scroll refresh interval goes from 45ms to 75ms and the blur radius is halved while scrolling, so the glass keeps moving with the list without paying a full-screen render per frame; (2) the long-press message menu became so blurred that the text was unreadable: the blur boost drops from 1.5 to 0.7, frost from 12/8 percent to 6/4 percent and the tint goes back up from 0.34 to 0.62, and the menu chrome is no longer wiped to fully transparent - its own colour is kept at 55 percent alpha (visual effect views at 45 percent alpha) so the white menu labels stay readable while the chat behind still shows through as frosted glass
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
