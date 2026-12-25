@@ -182,6 +182,11 @@ static const CGFloat WCDGlassEdgeWidthPt = 32.0;          // 折射带宽（pt�
 static const CGFloat WCDGlassEdgeBrighten = 12.0;         // 折射带边缘提亮（灰度）
 static double WCDGlassSampleCost = 0.0;                   // 采样耗时移动平均，用于自适应降频
 static const CGFloat WCDGlassCapsuleSideInset = 6.0;      // 胶囊左右内缩
+// 1.3.14：采样玻璃效果权重（1.0 为 1.3.9 基准，越大模糊/位移/折射带越重）
+static const CGFloat WCDChatGlassEffectWeight = 1.38;   // 聊天输入栏玻璃，滑到边缘时压缩感更明显
+static const CGFloat WCDTabGlassEffectWeight = 1.30;    // 底部 TabBar 胶囊
+static const CGFloat WCDMenuGlassEffectWeight = 1.22;   // 长按对话记录弹出菜单
+static const CGFloat WCDMenuGlassCornerRadius = 13.0;
 static const CGFloat WCDGlassCapsuleTopOverhang = 5.0;
 static const CGFloat WCDGlassCapsuleBottomOverhang = 6.0;
 static int WCDSampleGlassOkCount = 0;
@@ -387,7 +392,7 @@ static UIImage *WCDGlassLensDisplaceImage(UIImage *src, CGRect glassRect, CGFloa
 
 // 从视图层级里把矩形区域抓成图，做高斯模糊 + 位移折射后返回；hideView 抓图期间临时隐藏，避免自采样。
 static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGRect rectInSource,
-                                           CGRect glassRectInSource) {
+                                           CGRect glassRectInSource, CGFloat weight) {
     if (!source || CGRectIsEmpty(rectInSource)) return nil;
     CGRect bounds = source.bounds;
     if (CGRectIsEmpty(bounds)) return nil;
@@ -395,6 +400,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     if (CGRectIsNull(crop) || crop.size.width < 4.0 || crop.size.height < 4.0) return nil;
 
     CGFloat scale = MIN(UIScreen.mainScreen.scale, 2.0);
+    if (!(weight > 0.01)) weight = 1.0;
+    weight = MAX(0.4, MIN(2.2, weight));
     BOOL oldHidden = hideView ? hideView.hidden : NO;
     if (hideView) hideView.hidden = YES;
     UIImage *full = nil;
@@ -448,7 +455,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
     if (!blur) return full;
     [blur setValue:clamped forKey:kCIInputImageKey];
-    [blur setValue:@(WCDSampleGlassBlurRadius * scale) forKey:kCIInputRadiusKey];
+    [blur setValue:@(WCDSampleGlassBlurRadius * weight * scale) forKey:kCIInputRadiusKey];
     CIImage *blurred = blur.outputImage;
     if (!blurred) return full;
     CIImage *cropped = [blurred imageByCroppingToRect:ci.extent];
@@ -461,8 +468,13 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 
     // 1.3.9：把玻璃矩形换算到裁剪图像坐标系，位移以玻璃真实边缘为基准
     CGRect glassInImage = CGRectOffset(glassRectInSource, -crop.origin.x, -crop.origin.y);
-    UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage, WCDGlassLensDisplacePt,
-                                              WCDGlassLensChroma, WCDGlassEdgeWidthPt);
+    // 1.3.14: per-glass weight scales displacement / chroma / edge band
+    CGFloat edgeW = WCDGlassEdgeWidthPt * weight;
+    CGFloat edgeCap = MIN(CGRectGetWidth(glassInImage), CGRectGetHeight(glassInImage)) * 0.60;
+    if (edgeCap > 1.0 && edgeW > edgeCap) edgeW = edgeCap;
+    CGFloat chroma = MIN(0.55, WCDGlassLensChroma * weight);
+    UIImage *lens = WCDGlassLensDisplaceImage(image, glassInImage, WCDGlassLensDisplacePt * weight,
+                                              chroma, edgeW);
     WCDSampleGlassOkCount++;
     if (WCDSampleGlassOkCount <= 3 || WCDSampleGlassOkCount % 60 == 0) {
         WCDChatLog([NSString stringWithFormat:@"sample ok count=%d crop=%.0fx%.0f scale=%.1f",
@@ -502,6 +514,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
 @property (nonatomic, assign) CGRect sampleFrameInGlass;
 @property (nonatomic, assign) CGRect backdropGlassRectInSource;
 @property (nonatomic, assign) CGFloat backdropInset;
+// 1.3.14：每块采样玻璃的效果权重（1.0 为输入栏基准，>1 更重，边缘折射带更宽更明显）
+@property (nonatomic, assign) CGFloat glassEffectWeight;
 - (void)updateGlassAppearance;
 - (void)applyMotionTiltX:(CGFloat)tiltX tiltY:(CGFloat)tiltY;
 - (void)attachBackdropRoot:(UIView *)root scroll:(UIScrollView *)scroll rectInRoot:(CGRect)rect inset:(CGFloat)inset;
@@ -518,6 +532,7 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
         self.backgroundColor = UIColor.clearColor;
         self.clipsToBounds = NO;
         _glassTintScale = 1.0;
+        _glassEffectWeight = 1.0;
 
         UIVisualEffect *effect = nil;
         if (!WCDIsBelowIOS26()) {
@@ -838,7 +853,8 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
     _samplingBackdrop = YES;
     CFTimeInterval sampleT0 = CACurrentMediaTime();
     UIImage *image = WCDCaptureSampleGlassImage(root, self, _backdropRectInRoot,
-                                                _backdropGlassRectInSource);
+                                                _backdropGlassRectInSource,
+                                                self.glassEffectWeight);
     CFTimeInterval sampleCost = CACurrentMediaTime() - sampleT0;
     WCDGlassSampleCost = WCDGlassSampleCost > 0.0 ? (WCDGlassSampleCost * 0.8 + sampleCost * 0.2)
                                                  : sampleCost;
@@ -954,6 +970,37 @@ static WCDFauxGlassView *WCDAttachFauxGlass(UIView *host, CGRect targetFrame, CG
         [host sendSubviewToBack:glass];
     }
     return glass;
+}
+
+#pragma mark - Content Scroll Source
+
+// 1.3.14：本页最大的内容滚动视图，作为底栏/浮层玻璃的采样源
+static void WCDPickContentScrollView(UIView *view, NSInteger depth, UIScrollView **best, CGFloat *bestArea) {
+    if (!view || depth > 12) return;
+    if ([view isKindOfClass:UIScrollView.class]) {
+        UIScrollView *sv = (UIScrollView *)view;
+        if (!sv.hidden && sv.alpha > 0.05 && sv.bounds.size.height > 200.0) {
+            BOOL paging = sv.pagingEnabled && sv.bounds.size.width >= sv.bounds.size.height;
+            if (!paging) {
+                CGFloat area = sv.bounds.size.width * sv.bounds.size.height;
+                if (area > *bestArea) {
+                    *bestArea = area;
+                    *best = sv;
+                }
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        WCDPickContentScrollView(sub, depth + 1, best, bestArea);
+    }
+}
+
+static UIScrollView *WCDLargestContentScrollView(UIView *root) {
+    if (!root) return nil;
+    UIScrollView *best = nil;
+    CGFloat area = 0.0;
+    WCDPickContentScrollView(root, 0, &best, &area);
+    return best;
 }
 
 #pragma mark - Visual Switches
@@ -1275,6 +1322,20 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     CGRect pillFrame = CGRectMake(insetX, pillY, bounds.size.width - insetX * 2.0, pillH);
     WCDFauxGlassView *glass = WCDAttachFauxGlass(tabBar, pillFrame, pillH * 0.5);
     if (!glass) return;
+
+    // 1.3.14：底栏玻璃加重并接入真实采样，内容滑到栏下时能透出并在边缘被压缩
+    glass.glassEffectWeight = WCDTabGlassEffectWeight;
+    UIView *tabWindow = tabBar.window;
+    UIScrollView *tabSource = WCDLargestContentScrollView(tabWindow);
+    if (tabSource && tabWindow) {
+        CGFloat tabPad = WCDGlassSamplePad * WCDTabGlassEffectWeight;
+        CGRect tabPadInSource = [tabSource convertRect:CGRectInset(pillFrame, -tabPad, -tabPad)
+                                              fromView:tabBar];
+        if (CGRectGetWidth(tabPadInSource) > 12.0 && CGRectGetHeight(tabPadInSource) > 12.0) {
+            glass.usesSampledBackdrop = YES;
+            [glass attachBackdropRoot:tabSource scroll:tabSource rectInRoot:tabPadInSource inset:tabPad];
+        }
+    }
 
     NSArray<UITabBarItem *> *items = tabBar.items;
     NSUInteger count = items.count;
@@ -1623,6 +1684,148 @@ static WCDFauxGlassView *WCDChatFindSheet(UIView *host) {
     return nil;
 }
 
+#pragma mark - Floating Menu Glass (iOS < 26)
+
+static const void *WCDMenuGlassKey = &WCDMenuGlassKey;
+
+static void WCDHideVisualEffects(UIView *view, NSInteger depth) {
+    if (!view || depth > 4) return;
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:UIVisualEffectView.class]) {
+            if (!sub.hidden) sub.hidden = YES;
+        } else {
+            WCDHideVisualEffects(sub, depth + 1);
+        }
+    }
+}
+
+static UIScrollView *WCDContentScrollViewForMenu(UIView *menu) {
+    UIScrollView *source = WCDLargestContentScrollView(menu.window);
+    if (source) return source;
+    for (UIWindow *win in UIApplication.sharedApplication.windows) {
+        if (win == menu.window || win.hidden || win.alpha < 0.05) continue;
+        source = WCDLargestContentScrollView(win);
+        if (source) return source;
+    }
+    return nil;
+}
+
+static BOOL WCDLooksLikeFloatingMenu(UIView *view) {
+    if (!view || view.hidden || view.alpha < 0.05) return NO;
+    if (!view.window || CGRectIsEmpty(view.bounds)) return NO;
+    NSString *cls = NSStringFromClass(view.class);
+    if (cls.length == 0) return NO;
+    NSString *lower = cls.lowercaseString;
+    if (![lower containsString:@"menu"] && ![lower containsString:@"popover"] &&
+        ![lower containsString:@"popup"]) {
+        return NO;
+    }
+    if ([lower containsString:@"statusbar"] || [lower containsString:@"keyboard"] ||
+        [lower containsString:@"navigation"] || [lower containsString:@"tabbar"] ||
+        [lower containsString:@"input"] || [lower containsString:@"controller"]) {
+        return NO;
+    }
+    CGSize size = view.bounds.size;
+    if (size.width < 60.0 || size.height < 30.0) return NO;
+    if (size.width > 520.0 || size.height > 900.0) return NO;
+    return YES;
+}
+
+static void WCDApplyMenuGlass(UIView *menu) {
+    if (!WCDLooksLikeFloatingMenu(menu)) return;
+    if (objc_getAssociatedObject(menu, WCDMenuGlassKey)) return;
+    objc_setAssociatedObject(menu, WCDMenuGlassKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    CGRect bounds = menu.bounds;
+    // 先清掉菜单自带的不透明底色 / 毛玻璃，玻璃才能透出背后聊天内容
+    if (CGColorGetAlpha(menu.backgroundColor.CGColor) > 0.02) menu.backgroundColor = UIColor.clearColor;
+    if (menu.layer.contents) menu.layer.contents = nil;
+    for (UIView *sub in menu.subviews) {
+        if (CGColorGetAlpha(sub.backgroundColor.CGColor) > 0.02) sub.backgroundColor = UIColor.clearColor;
+    }
+    WCDHideVisualEffects(menu, 0);
+    menu.clipsToBounds = NO;
+
+    WCDFauxGlassView *glass = WCDOwnedGlass(menu);
+    if (!glass) {
+        glass = [[WCDFauxGlassView alloc] initWithFrame:bounds];
+        glass.tag = WCDFauxGlassTag;
+        [menu insertSubview:glass atIndex:0];
+    }
+    glass.frame = bounds;
+    glass.glassSquareCorners = NO;
+    glass.glassCornerRadius = WCDMenuGlassCornerRadius;
+    glass.glassTintScale = 0.55;
+    glass.glassEffectWeight = WCDMenuGlassEffectWeight;
+    [menu sendSubviewToBack:glass];
+
+    UIScrollView *source = WCDContentScrollViewForMenu(menu);
+    if (source) {
+        CGFloat pad = WCDGlassSamplePad * 0.75;
+        CGRect padInSource = [source convertRect:CGRectInset(bounds, -pad, -pad) fromView:menu];
+        if (CGRectGetWidth(padInSource) > 12.0 && CGRectGetHeight(padInSource) > 12.0) {
+            glass.usesSampledBackdrop = YES;
+            [glass attachBackdropRoot:source scroll:source rectInRoot:padInSource inset:pad];
+        }
+    }
+    WCDChatLog([NSString stringWithFormat:@"menu glass cls=%@ size=%.0fx%.0f sampled=%@",
+                NSStringFromClass(menu.class), bounds.size.width, bounds.size.height,
+                glass.usesSampledBackdrop ? @"Y" : @"N"]);
+}
+
+static void WCDScanFloatingMenu(UIView *view, NSInteger depth) {
+    if (!view || depth > 4) return;
+    if (WCDLooksLikeFloatingMenu(view)) {
+        WCDApplyMenuGlass(view);
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        WCDScanFloatingMenu(sub, depth + 1);
+    }
+}
+
+static void WCDScanAllWindowsForMenu(void) {
+    for (UIWindow *win in UIApplication.sharedApplication.windows) {
+        if (win.hidden || win.alpha < 0.05) continue;
+        WCDScanFloatingMenu(win, 0);
+    }
+}
+
+static void (*WCDOriginalWindowDidAddSubview)(id, SEL, UIView *);
+static void WCDHookWindowDidAddSubview(id self, SEL selector, UIView *view) {
+    if (WCDOriginalWindowDidAddSubview) WCDOriginalWindowDidAddSubview(self, selector, view);
+    if (!view || !WCDIsBelowIOS26()) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WCDScanFloatingMenu(view, 0);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WCDScanFloatingMenu(view, 0);
+    });
+}
+
+static void (*WCDOriginalApplicationSendEvent)(id, SEL, UIEvent *);
+static void WCDHookApplicationSendEvent(id self, SEL selector, UIEvent *event) {
+    if (WCDOriginalApplicationSendEvent) WCDOriginalApplicationSendEvent(self, selector, event);
+    if (!event || !WCDIsBelowIOS26()) return;
+    if (event.type != UIEventTypeTouches) return;
+    BOOL began = NO;
+    for (UITouch *touch in event.allTouches) {
+        if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
+    }
+    if (!began) return;
+    static CFTimeInterval lastMenuScan = 0.0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - lastMenuScan < 0.25) return;
+    lastMenuScan = now;
+    // \u957f\u6309\u83dc\u5355\u5728\u6309\u4e0b\u540e 0.5s \u5de6\u53f3\u5f39\u51fa\uff0c\u5ef6\u65f6\u626b\u4e00\u6b21\u515c\u5e95
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WCDScanAllWindowsForMenu();
+    });
+}
+
 static void WCDPrepareChatBackdrop(UIView *inputBar) {
     // iOS 26+ 有系统 UIGlassEffect，无需这套低版本补齐逻辑
     if (!WCDChatTrueGlassEnabled || WCDIsBelowIOS26() == NO) return;
@@ -1694,6 +1897,8 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
         }
         sheet.glassFullBlur = YES;
         sheet.glassTintScale = WCDChatGlassTintScale;
+        // 1.3.14：输入栏玻璃加重，贴近 Turrit 的强边缘折射与模糊
+        sheet.glassEffectWeight = WCDChatGlassEffectWeight;
 
         CGRect sheetFrame = [glassSuper convertRect:frameInRoot fromView:root];
         if (!CGRectEqualToRect(sheet.frame, sheetFrame)) sheet.frame = sheetFrame;
@@ -1701,7 +1906,7 @@ static void WCDPrepareChatBackdrop(UIView *inputBar) {
         sheet.usesSampledBackdrop = YES;
         UIView *sampleSource = list ? (UIView *)list : root;
         // 1.3.9：采样区向玻璃四周外扩，边缘折射才能取到玻璃「外部」的真实背景
-        CGFloat samplePad = WCDGlassSamplePad;
+        CGFloat samplePad = WCDGlassSamplePad * WCDChatGlassEffectWeight;
         CGRect paddedInRoot = CGRectInset(frameInRoot, -samplePad, -samplePad);
         CGRect sampleRect = [sampleSource convertRect:paddedInRoot fromView:root];
         [sheet attachBackdropRoot:sampleSource scroll:list rectInRoot:sampleRect inset:samplePad];
@@ -2996,6 +3201,22 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
         installed += WCDInstallMethod(WCDBizGlassViewClass, @selector(setFrame:),
                                       (IMP)WCDHookBizGlassSetFrame, &WCDOriginalBizGlassSetFrame,
                                       @encode(void), 3, @encode(CGRect));
+    }
+
+    // 1.3.14：长按弹出菜单玻璃依赖窗口新增子视图与触摸事件主动扫描
+    Class windowClass = NSClassFromString(@"UIWindow");
+    if (windowClass) {
+        installed += WCDInstallMethod(windowClass, @selector(didAddSubview:),
+                                      (IMP)WCDHookWindowDidAddSubview,
+                                      (IMP *)&WCDOriginalWindowDidAddSubview,
+                                      @encode(void), 3, @encode(id));
+    }
+    Class appClass = NSClassFromString(@"UIApplication");
+    if (appClass) {
+        installed += WCDInstallMethod(appClass, @selector(sendEvent:),
+                                      (IMP)WCDHookApplicationSendEvent,
+                                      (IMP *)&WCDOriginalApplicationSendEvent,
+                                      @encode(void), 3, @encode(id));
     }
 
     return installed;

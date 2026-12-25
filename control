@@ -1,8 +1,8 @@
 Package: im.mjh.wcduostyle
 Name: WCDuoStyle
-Version: 1.3.13
+Version: 1.3.14
 Architecture: iphoneos-arm64
-Description: 1.3.13 restore the faux glass on chat navigation bar back / more icons removed by 1.3.12 (which made the whole page look flat transparent), while keeping it shadow-free: button glass renders with reduced tint, zero layer shadow radius/offset, and navigation bar chrome cleanup no longer hides glass layers
+Description: 1.3.14 heavier chat glass: per-glass effect weight scales blur / lens displacement / chroma / edge refraction band (edge band cap widened), chat input bar and tab bar now sample real content with stronger refraction so text sliding under the bar gets a compressed Turrit-like edge; tab bar gets true backdrop sampling; long-press message menu now renders a sampled glass panel replacing its opaque background
 Maintainer: Junhong
 Author: Junhong
 Section: Tweaks
