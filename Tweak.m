@@ -874,7 +874,9 @@ static UIImage *WCDCaptureSampleGlassImage(UIView *source, UIView *hideView, CGR
             _frostView.frame = bounds;
             _frostView.layer.cornerRadius = radius;
             _frostView.alpha = MAX(0.0, MIN(1.0, _glassFrost));
-            _frostView.hidden = !(sampled && _glassFrost > 0.01);
+            // 1.3.19：磨砂层现在是菜单白字唯一的对比来源，不能再绑「采样成功」——
+            // 首帧采样抓空时它必须已经在位，否则底色一清就是白字压在原始聊天内容上，直接看不见
+            _frostView.hidden = !(_glassFrost > 0.01);
         }
     }
     if (_clipView.layer.cornerRadius != radius) {
